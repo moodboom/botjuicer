@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+# claw-attention: Claude Code hook (all of Notification, Stop, UserPromptSubmit, PreToolUse, PostToolUse, SubagentStart, SubagentStop, PostCompact, SessionEnd; registered in
+# /etc/claude-code/managed-settings.json so EVERY member gets it) that records whether this session is waiting on the member.
+# State file ~/.cache/claw-attention/<key>.json {state: asking|working|idle, reason, at: epoch s, cwd, agents: [agent_id...]}; key = the tmux session
+# name when $TMUX is set, else the Claude session_id. mam-chatd GET /attention reads them (drives the top-bar mascot).
+#   Notification -> asking (reason = notification_type or message; idle_prompt ignored)    UserPromptSubmit/PreToolUse/PostToolUse -> working
+#   Stop -> asking if the last assistant text ends in "?" (same rule as BPMascotTriggers.asksForInput), else idle
+#   SubagentStart/SubagentStop -> working; `agents` = the ids of the subagents running right now (the mascot's raindrops), kept across
+#   EVERY other event: a background agent outlives the turn that started it, so Stop / UserPromptSubmit must not clear it (they did
+#   until 2026-11-11 and its gem vanished the moment the turn ended). `started` {id: epoch} and `tdir` (the session's subagent
+#   transcript dir) let mam-chatd drop an agent that died without a SubagentStop. Updated under a lock.
+#   What Claude Code really fires (measured 2026-12-23 on 2.1.357, .claude/skills/journal-claw "Terminal attention"):
+#   - a subagent's OWN tool calls fire PreToolUse/PostToolUse here with its `agent_id`: that is the agent working, not the session's
+#     main loop. Such an event never changes an idle/asking state (same rule as SubagentStart/Stop) and it puts the agent (back) in `agents`.
+#   - SubagentStop also fires for Claude Code's own helper agents (prompt suggestions, /btw), which never fired a SubagentStart: a
+#     stop removes ONLY the id it names (it used to remove the last listed agent, so every ended turn cost a running agent its entry).
+#   - a background agent that ends its turn to wait for its own background command fires SubagentStop, and SubagentStart again (same
+#     id) when the command finishes or the session messages it. While it waits it is in `waiting` {id: [shell task ids]} (the shells it
+#     started: `bgsh` {task id: agent id}, from its Bash PostToolUse), not in `agents`; `stopped` {id: epoch} = when an agent last stopped.
+#   - Stop and SubagentStop carry `background_tasks` (the session's running background work): at Stop `agents` is set to its running
+#     subagents, and a waiting agent none of whose shells still runs is dropped.
+#   PostCompact -> state, reason and stamp kept (a compaction is not a turn); only ctx changes, to the compaction's postTokens (0 = unknown)
+#   SessionEnd -> file removed
+# Prints nothing (stdout of some hooks feeds back into Claude), always exits 0, never breaks the session.
+import fcntl, json, os, re, subprocess, sys, time
+
+TAIL = 200 * 1024
+
+def last_assistant_text(path):
+	with open(path, 'rb') as f:
+		f.seek(0, 2); size = f.tell(); f.seek(max(0, size - TAIL)); data = f.read()
+	lines = data.decode('utf-8', 'replace').split('\n')
+	if size > TAIL: lines = lines[1:]  # first line is cut
+	for ln in reversed(lines):
+		if '"assistant"' not in ln: continue
+		try: m = json.loads(ln)
+		except Exception: continue
+		if m.get('type') != 'assistant': continue
+		c = (m.get('message') or {}).get('content')
+		if isinstance(c, str): return c
+		txt = [b.get('text', '') for b in c or [] if isinstance(b, dict) and b.get('type') == 'text']
+		if txt and ''.join(txt).strip(): return '\n'.join(txt)
+	return ''
+
+def context_used(path, compacted=False):
+	# How full the session's context is: the tokens its last main-thread reply read (input + cache read + cache write) plus what it wrote,
+	# from that reply's own `usage` in the transcript. A main-thread compaction record (`system` / `compact_boundary`) NEWER than that
+	# reply wins: its `compactMetadata.postTokens` (the context size right after the compaction), 0 when it carries none (= unknown: the
+	# bar hides until the next reply; never the pre-compaction number). None = nothing found in the tail (a turn that ended in very large
+	# tool output): the caller keeps what it had. compacted=True (PostCompact): a reply found BEFORE any boundary means the transcript
+	# has not caught up with the compaction yet (it is written asynchronously) -> None.
+	with open(path, 'rb') as f:
+		f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 10 * TAIL)); data = f.read()
+	lines = data.decode('utf-8', 'replace').split('\n')
+	if size > 10 * TAIL: lines = lines[1:]
+	for ln in reversed(lines):
+		cb = '"compact_boundary"' in ln
+		if not cb and ('"usage"' not in ln or '"assistant"' not in ln): continue
+		try: m = json.loads(ln)
+		except Exception: continue
+		if m.get('isSidechain'): continue
+		if m.get('type') == 'system' and m.get('subtype') == 'compact_boundary':
+			md = m.get('compactMetadata') if isinstance(m.get('compactMetadata'), dict) else {}
+			try: return max(0, int(md.get('postTokens') or 0))
+			except Exception: return 0
+		if m.get('type') != 'assistant': continue
+		u = (m.get('message') or {}).get('usage')
+		if not isinstance(u, dict): continue
+		n = sum(int(u.get(k) or 0) for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'))
+		if n > 0: return None if compacted else n
+	return None
+
+def compact_window():
+	# The size at which this session compacts by itself, from the session's own environment (hooks inherit it): the launcher's
+	# CLAUDE_CODE_AUTO_COMPACT_WINDOW (claw-attach), which wins over /config. 0 = not set here (a session started another way).
+	try: return max(0, int(os.environ.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW') or 0))
+	except Exception: return 0
+
+def asks(text):
+	ls = [l.strip() for l in text.split('\n') if l.strip()]
+	if not ls: return False
+	s = ls[-1]
+	i = len(s)
+	while i > 0 and not (s[i - 1].isalnum() or s[i - 1] in '?？'): i -= 1
+	return s[:i].endswith(('?', '？'))
+
+def tmux_name():
+	sock = os.environ.get('TMUX', '').split(',')[0]
+	if not sock: return ''
+	try:
+		r = subprocess.run(['tmux', '-S', sock, 'display-message', '-p', '#S'], capture_output=True, text=True, timeout=1)
+		return r.stdout.strip()
+	except Exception: return ''
+
+def claude_pid():
+	# The Claude Code process this hook runs under (its nearest ancestor named `claude`): mam-chatd counts that process's running shell
+	# commands (its child shells) for the mascot's shell gems. 0 = not found.
+	pid = os.getppid()
+	for _ in range(8):
+		try:
+			with open('/proc/%d/comm' % pid) as i: comm = i.read().strip()
+			if comm == 'claude': return pid
+			with open('/proc/%d/stat' % pid) as i: pid = int(i.read().rsplit(')', 1)[1].split()[1])
+		except Exception: return 0
+		if pid <= 1: return 0
+	return 0
+
+def main():
+	try: p = json.load(sys.stdin)
+	except Exception: return
+	ev = p.get('hook_event_name', '')
+	key = re.sub(r'[^A-Za-z0-9._-]', '_', tmux_name() or str(p.get('session_id') or ''))[:100].lstrip('.')
+	if not key: return
+	d = os.path.join(os.path.expanduser('~'), '.cache', 'claw-attention'); f = os.path.join(d, key + '.json')
+	if ev == 'SessionEnd':
+		for x in (f, f + '.lock'):  # the lock too: it was left behind for every ended session (2026-12-13)
+			try: os.remove(x)
+			except OSError: pass
+		return
+	if ev == 'Notification' and (p.get('notification_type') == 'idle_prompt' or 'waiting for your input' in str(p.get('message') or '')):
+		return  # the ~60 s "still idle" nudge after EVERY turn: not a question (Stop already caught a turn ending in one)
+	if ev == 'Notification': st, why = 'asking', str(p.get('notification_type') or p.get('message') or 'notification')[:200]
+	elif ev in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'SubagentStart', 'SubagentStop'): st, why = 'working', ev
+	elif ev == 'Stop':
+		q = False
+		try: q = bool(p.get('transcript_path')) and asks(last_assistant_text(p['transcript_path']))
+		except Exception: pass
+		st, why = ('asking', 'question') if q else ('idle', 'turn ended')
+	elif ev == 'PostCompact':
+		st, why = '', ''  # a compaction is not a turn: the old state, reason and stamp are kept (below)
+		# ctx = the context size right after the compaction: the transcript's compact_boundary `postTokens`. The transcript may lag the
+		# hook, so wait briefly (<= ~1 s, outside the lock; the hook's timeout is 5 s) for the boundary; none -> 0 (bar hidden until the
+		# next reply), never the pre-compaction number.
+		cctx, tp = None, str(p.get('transcript_path') or '')
+		for i in range(6):
+			try: cctx = context_used(tp, compacted=True) if tp else 0
+			except Exception: cctx = 0
+			if cctx is not None: break
+			time.sleep(0.2)
+		cctx = cctx or 0
+	else: return
+	os.makedirs(d, exist_ok=True)
+	with open(f + '.lock', 'w') as lk:  # subagents start and stop in parallel: one writer at a time, else an update is lost
+		fcntl.flock(lk, fcntl.LOCK_EX)
+		# agents = ids of the subagents running now; models = {id: model} for the mascot's gems; pending = the models of Agent tool
+		# calls whose subagent has not started yet (PreToolUse carries the call's `model`, SubagentStart only the id: first in, first out).
+		# '' = no model named on the call (the subagent inherits the session's model).
+		agents, models, pending, started, tdir, at, doing, ck = [], {}, [], {}, '', int(time.time()), '', 0
+		stopped, waiting, bgsh, now = {}, {}, {}, int(time.time())
+		sub = ev in ('PreToolUse', 'PostToolUse') and bool(p.get('agent_id'))  # a subagent's own tool call, not the main loop's
+		ctx = 0  # context tokens after the last finished turn or compaction (context_used); kept across events, measured again at each Stop / PostCompact
+		turn = ev in ('UserPromptSubmit', 'Stop')  # a new or ended turn: Agent calls still waiting for their SubagentStart are forgotten
+		had, old_ws = False, {}
+		if True:
+			try:
+				with open(f) as i: old = json.load(i)
+				had = True
+				# A subagent event is not the session working: background agents and Claude Code's own helper agents report in AFTER
+				# the turn's Stop, and flipping to 'working' there left a session that waits on the member under a lightning bolt until
+				# the next prompt (2026-11-10). After Stop / a question, such an event keeps the state, its reason and its stamp.
+				if (sub or ev in ('SubagentStart', 'SubagentStop')) and old.get('state') in ('idle', 'asking'):
+					st, why, at = old['state'], str(old.get('reason') or '')[:200], int(old.get('at') or at)
+				if ev == 'PostCompact' and old.get('state') in ('idle', 'asking', 'working'):  # a compaction (manual, auto, idle) is not a turn
+					st, why, at = old['state'], str(old.get('reason') or '')[:200], int(old.get('at') or at)
+				if isinstance(old.get('agents'), list): agents = [str(a)[:80] for a in old['agents']][:64]
+				if isinstance(old.get('models'), dict): models = {str(k)[:80]: str(v)[:60] for k, v in old['models'].items() if str(k)[:80] in agents}
+				if isinstance(old.get('started'), dict): started = {str(k)[:80]: int(v) for k, v in old['started'].items() if str(k)[:80] in agents}
+				if isinstance(old.get('waiting'), dict): waiting = {str(k)[:80]: [str(t)[:40] for t in v][:16] for k, v in list(old['waiting'].items())[:64] if isinstance(v, list)}
+				if isinstance(old.get('models'), dict): models.update({k: str(old['models'].get(k) or '')[:60] for k in waiting})
+				if isinstance(old.get('stopped'), dict): stopped = {str(k)[:80]: int(v) for k, v in old['stopped'].items() if now - int(v) < 86400}
+				if isinstance(old.get('bgsh'), dict): bgsh = {str(k)[:40]: str(v)[:80] for k, v in list(old['bgsh'].items())[-64:]}
+				agents = [a for a in agents if at - started.get(a, at) < 86400]  # bound the list: a day-old entry is a lost SubagentStop
+				tdir = str(old.get('tdir') or '')[:400]
+				old_ws = old.get('wsince') if isinstance(old.get('wsince'), dict) else {}
+				ctx = max(0, int(old.get('ctx') or 0))
+				# ck = when the session was last seen in a checkpoint (epoch s): it outlives the turn, so chatd can hold the plunger loop long
+				# enough for a 10 s poll to catch it and play it through (2026-11-12: never saw it).
+				ck = int(time.time()) if old.get('doing') == 'checkpoint' else int(old.get('ck') or 0)
+				if not turn and old.get('doing') == 'checkpoint': doing = 'checkpoint'  # lasts until the turn ends or the next prompt
+				if isinstance(old.get('pending'), list) and not turn: pending = [str(m)[:60] for m in old['pending']][:64]
+			except Exception: pass
+		# No state file = no turn is running (never prompted, or /clear just fired SessionEnd and removed it). A subagent event that arrives then
+		# must not CREATE a 'working' state: nothing would ever end it. Seen 2026-11-25: /clear at 01:12:54, a SubagentStop one second later
+		# wrote 'working', and the idle session showed a busy mascot for 13 hours.
+		if not had and (sub or ev in ('SubagentStart', 'SubagentStop', 'PostCompact')): return
+		if not st: return  # PostCompact over a state file that names no state: nothing to keep
+		aid = re.sub(r'[^A-Za-z0-9._-]', '_', str(p.get('agent_id') or p.get('agent_type') or ''))[:80]
+		tp = str(p.get('transcript_path') or '')
+		if tp.endswith('.jsonl'): tdir = tp[:-6] + '/subagents'  # where Claude Code writes agent-<id>.jsonl (liveness evidence for chatd)
+		# doing = 'checkpoint' while the turn runs the checkpoint skill (typed or injected as /checkpoint, or invoked by the model through the
+		# Skill tool): the mascot plays its plunger loop instead of thinking.
+		ti = p.get('tool_input') if isinstance(p.get('tool_input'), dict) else {}
+		if ev == 'UserPromptSubmit' and re.match(r'\s*/checkpoint\b', str(p.get('prompt') or '')): doing = 'checkpoint'
+		if ev == 'PreToolUse' and not sub and p.get('tool_name') == 'Skill' and str(ti.get('skill') or '').split(':')[-1] == 'checkpoint': doing = 'checkpoint'
+		if doing == 'checkpoint': ck = int(time.time())
+		if ev == 'Stop' and tp:
+			try:
+				v = context_used(tp)
+				if v is not None: ctx = v
+			except Exception: pass
+		if ev == 'PostCompact': ctx = cctx
+		if ev == 'PreToolUse' and p.get('tool_name') in ('Agent', 'Task'):
+			pending.append(str(ti.get('model') or '')[:60])
+		elif ev == 'SubagentStart' and aid:
+			if aid not in agents:
+				agents.append(aid)
+				# a resumed agent (same id, after a wait or a message) keeps the model it had; a new one takes the Agent call's
+				models[aid] = models.get(aid, '') if aid in waiting or aid in stopped else str(p.get('model') or (pending.pop(0) if pending else ''))[:60]
+				started[aid] = now
+			waiting.pop(aid, None); stopped.pop(aid, None)
+		# background_tasks (Stop / SubagentStop): the session's running background work, [{id, type: subagent|shell, status}]
+		bt = p.get('background_tasks') if isinstance(p.get('background_tasks'), list) else None
+		run = {str(t.get('id') or ''): str(t.get('type') or '') for t in bt or [] if isinstance(t, dict) and t.get('status') == 'running'}
+		if sub:
+			if aid not in agents: agents.append(aid); models.setdefault(aid, ''); started[aid] = now  # its tool call proves it runs
+			waiting.pop(aid, None); stopped.pop(aid, None)
+			tr = p.get('tool_response') if isinstance(p.get('tool_response'), dict) else {}
+			tid = re.sub(r'[^A-Za-z0-9._-]', '_', str(tr.get('backgroundTaskId') or ''))[:40]
+			if ev == 'PostToolUse' and tid: bgsh[tid] = aid  # a background command this agent started: it may end its turn to wait for it
+		elif ev == 'SubagentStop':
+			# only the agent the event names; with no id at all (an old Claude Code) one agent fewer
+			gone = aid if p.get('agent_id') else (aid if aid in agents else (agents[-1] if agents else ''))
+			mine = [t for t, a in bgsh.items() if a == gone and run.get(t) == 'shell'] if gone else []
+			if gone in agents or gone in waiting:
+				agents = [a for a in agents if a != gone]
+				if mine: waiting[gone] = mine[:16]  # it ended its turn with its own background command running: it resumes when that ends
+				else: waiting.pop(gone, None); stopped[gone] = now
+		elif ev == 'Stop' and bt is not None:
+			# the turn ended: Claude Code's own list of running subagents is the truth (heals an entry a lost event left or took)
+			for a in [a for a in agents if a not in run]: stopped[a] = now
+			agents = [a for a in agents if a in run]
+			for t, k in run.items():
+				k2 = re.sub(r'[^A-Za-z0-9._-]', '_', t)[:80]
+				if k == 'subagent' and k2 and k2 not in agents and len(agents) < 64: agents.append(k2); started[k2] = now; waiting.pop(k2, None); stopped.pop(k2, None)
+		if bt is not None:
+			bgsh = {t: a for t, a in bgsh.items() if run.get(t) == 'shell'}
+			for a in list(waiting):
+				waiting[a] = [t for t in waiting[a] if run.get(t) == 'shell']
+				if not waiting[a]: del waiting[a]; stopped[a] = now  # its command ended and it did not start again
+		for a in agents: waiting.pop(a, None)
+		started = {a: started[a] for a in agents if a in started}; models = {a: models.get(a, '') for a in agents + list(waiting)}
+		stopped = dict(sorted(((a, v) for a, v in stopped.items() if a not in agents and a not in waiting), key=lambda x: x[1])[-64:])
+		wsince = {a: int((old_ws if had else {}).get(a) or now) for a in waiting} if waiting else {}
+		tmp = f + '.tmp%d' % os.getpid()
+		with open(tmp, 'w') as o: json.dump({'state': st, 'reason': why, 'at': at, 'cwd': p.get('cwd', ''), 'agents': agents, 'models': models, 'pending': pending, 'started': started, 'stopped': stopped, 'waiting': waiting, 'wsince': wsince, 'bgsh': bgsh, 'tdir': tdir, 'pid': claude_pid(), 'doing': doing, 'ck': ck, 'ctx': ctx, 'ctx_max': compact_window()}, o)
+		os.replace(tmp, f)
+
+try: main()
+except BaseException: pass
+sys.exit(0)

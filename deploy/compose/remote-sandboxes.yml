@@ -1,0 +1,22 @@
+# remote-sandboxes.yml: the APP HOST's stack when member sandboxes run on a sandbox host apart from it (docs/design/sandbox-host.md
+# step 5). Layered over compose.yml: dev/app-deploy.sh writes COMPOSE_FILE=compose.yml:remote-sandboxes.yml into .env when the
+# terraform switch homes_on_sandbox_host is on. The app then drives the OTHER machine's restricted docker proxy over mutual TLS
+# (the client pair from SSM /mam/certs/dockerhost-*, written to ./docker-tls by the deploy) and mirrors both stores there
+# (server/lib/storeMirror.js). MAM_SANDBOX_HOMES / _DEVICE in .env are then the sandbox host's, not this machine's.
+# This machine's own dockerproxy and netguard are OFF here (the profile below is never selected; dev/app-deploy.sh removes their
+# containers): no sandbox is created on it, so nothing on it needs the docker socket. Its two sandbox bridges stay, empty: the app,
+# the edge and the mail gateway keep their fixed addresses on them.
+services:
+  dockerproxy:
+    profiles: [local-sandboxes]
+  netguard:
+    profiles: [local-sandboxes]
+  app:
+    environment:
+      MAM_DOCKER_HOST: https://${MAM_SANDBOXHOST_ADDR:?set MAM_SANDBOXHOST_ADDR in .env}:2376
+      MAM_DOCKER_TLS_CA: /docker-tls/ca.crt
+      MAM_DOCKER_TLS_CERT: /docker-tls/client.crt
+      MAM_DOCKER_TLS_KEY: /docker-tls/client.key
+      MAM_STORE_MIRROR: "1"
+    volumes:
+      - ./docker-tls:/docker-tls:ro

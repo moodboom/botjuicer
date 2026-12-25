@@ -1,0 +1,80 @@
+# Edge for the `caddy` profile of deploy/compose: automatic HTTPS for MAM_DOMAIN (Let's Encrypt; ports 80+443 must reach this
+# host and the DNS must point here - NOT behind the Cloudflare proxy; use the `nginx` profile for that). MAM_SITE_ADDRESS
+# overrides the site address (":80" = plain HTTP, for tests behind another TLS terminator).
+# Same behaviour as nginx.conf: / and the chat WebSocket -> app; /internal/ -> 404; /claw/ = the member's sandbox ttyd behind
+# an auth gate: the app (GET /_claw_authz, which reads X-Original-URI) answers 2xx with X-Claw-Upstream (ip:7681) and X-Claw-Auth
+# (the ttyd credential, injected as Authorization); any other status is returned to the client as-is.
+# Caddy drops a client-supplied X-Forwarded-For (no trusted_proxies) and appends the peer, so the app's MAM_TRUST_PROXY=1 takes
+# the real client address.
+{$MAM_SITE_ADDRESS} {
+	request_body {
+		max_size 140MB
+	}
+
+	handle /internal/* {
+		respond 404
+	}
+
+	# The auth gate's own address is for the edge's subrequest only (forward_auth below goes straight to app:3000, not through these
+	# routes); a browser gets 404, as nginx's `internal` gives.
+	handle /_claw_authz {
+		respond 404
+	}
+
+	handle /claw/* {
+		route {   # route = literal order (the strip must come after the auth subrequest, which needs the original URI)
+			request_header -X-Claw-Upstream   # never the client's: only what the gate answers below may name the upstream
+			request_header -X-Claw-Auth       # and the credential
+			forward_auth app:3000 {
+				uri /_claw_authz
+				header_up X-Original-URI {http.request.uri}
+				header_up -Upgrade        # the auth subrequest is plain HTTP: ttyd's /ws upgrade headers must not reach the app's
+				header_up -Connection     # websocket layer (nginx's auth_request never forwards them; Caddy would)
+				copy_headers X-Claw-Upstream X-Claw-Auth
+			}
+			uri strip_prefix /claw
+			request_header -Authorization
+			@auth header X-Claw-Auth *
+			request_header @auth Authorization {http.request.header.X-Claw-Auth}
+			request_header -X-Claw-Auth
+			header Cache-Control "no-store, private"
+			reverse_proxy {http.request.header.X-Claw-Upstream} {
+				flush_interval -1
+				transport http {
+					read_timeout 1h
+					write_timeout 1h
+				}
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy app:3000 {
+			flush_interval -1   # the chat WebSocket and streamed responses are never buffered
+		}
+	}
+
+	# The app container is being replaced (deploy/roll.sh) or is down: the upstream dial fails -> 502/503/504. A page request gets
+	# the self-contained "Updating" screen (it names no site: the edge does not know the site's name) (edge/maintenance.html, built by dev/make-maintenance.mjs: large animated
+	# mascot, polls /healthz and reloads by itself); an API / terminal request gets a small JSON 503 `maintenance` the SPA turns
+	# into its own banner. Both carry Retry-After and are never cached. This edge keeps running through a roll (roll.sh leaves it up).
+	handle_errors {
+		@down expression `{err.status_code} in [502, 503, 504]`
+		handle @down {
+			header Retry-After 5
+			header Cache-Control "no-store"
+			@api path /api/* /claw/* /healthz /blog/chat-ws /chat-ws
+			handle @api {
+				header Content-Type "application/json; charset=utf-8"
+				respond `{"code":"maintenance","message":"Updating. Back in a few seconds."}` 503
+			}
+			handle {
+				root * /srv/edge
+				rewrite * /maintenance.html
+				file_server {
+					status 503
+				}
+			}
+		}
+	}
+}

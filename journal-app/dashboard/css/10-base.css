@@ -1,0 +1,537 @@
+/* Journal dashboard — left navigator bar + right detail page. */
+:root {
+	--bg: #14161a;
+	--bg2: #14161a;   /* body gradient bottom — flat in the baseline theme */
+	--panel: #1d2026;
+	--panel-2: #23272f;
+	--line: #2e333d;
+	--ink: #e7e9ee;
+	--ink-dim: #9aa1ad;
+	--accent: #6ea8fe;
+	--accent-dim: #2b3a55;
+	--done: #3fb950;
+	--ok: #34d399;    /* status greens/ambers/reds — themed via data-bp-theme blocks */
+	--warn: #fbbf24;
+	--bad: #f87171;
+	--g-todo: #6ea8fe;    /* graph node identity (blue-teal/green/amber families) */
+	--g-journal: #34d399;
+	--g-project: #fbbf24;
+	--g-off: #4b5563;     /* done/archived — deliberately recessive */
+	--g-edge: #3a4150;    /* struct/base edges */
+	--g-elink: #6ea8fe;   /* wikilink edges */
+	--g-etree: #aab3c2;   /* hierarchy skeleton + arrowhead */
+	--g-ement: #8b93a3;   /* mention edges */
+	/* usage-bar palette — deliberately LIGHT so the dark bar text stays readable */
+	--usage-track: #e9edf2;
+	--usage-gray: #c8b57d;   /* soft gold (was gray #c2c9d3) — the "used, on-schedule" band, so an almost-full-but-on-pace bar reads gold, not alarming red */
+	--usage-green: #b3eac5;   /* headroom band, lightened from #8fe0ac */
+	--usage-red: #b07878;   /* over-pace band, darkened 15%+15% from #f4a6a6 for a clearer alarm */
+	--usage-ink: #1f2937;
+}
+* { box-sizing: border-box; }
+/* overscroll-behavior:none stops the browser's pull-to-refresh / overscroll
+   from hijacking vertical swipes (which otherwise reloads the page on mobile). */
+html, body { margin: 0; height: 100%; overscroll-behavior: none; }
+body {
+	background-color: var(--bg); color: var(--ink);
+	background-image: linear-gradient(180deg, var(--bg), var(--bg2));
+	background-attachment: fixed;
+	font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+/* 100dvh tracks the *visible* viewport, so the bottom never hides under
+   mobile browser chrome (Brave's footer); 100vh is the desktop fallback.
+   overflow: clip (NOT hidden): a hidden box is still a scroll container, and
+   Android's keyboard focus-reveal scrolls those programmatically — a stray
+   scrollTop then sticks and clips the top bar with no way to scroll back.
+   clip is not scrollable at all, so the reveal can never wedge it. Same on
+   every fixed-layout wrapper below (hidden fallback first for old engines). */
+#bp-app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; overflow: clip; }
+
+/* padding-top by the safe-area inset so the ☰ menu clears the status-bar clock/notch
+   in full-screen / installed-app mode (viewport-fit=cover + black-translucent draws
+   under it); left/right insets handle the landscape notch. */
+.bp-top { display: flex; align-items: center; gap: 10px; min-height: calc(64px + env(safe-area-inset-top, 0px)); padding: calc(8px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 8px calc(14px + env(safe-area-inset-left, 0px)); border-bottom: 1px solid var(--line); background: var(--panel); position: relative; z-index: 60; }
+.bp-top .spacer { flex: 1; }
+/* Centre name slot (2026-10-30): the open todo/project NAME + ▾ switcher caret. The two
+   spacers centre it; min-width:0 + the name's ellipsis let it shrink on a phone. */
+.bp-top .bp-top-title { flex: 0 1 auto; min-width: 0; display: inline-flex; justify-content: center; }
+.bp-top-name { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
+.bp-top-name-txt { min-width: 0; font: 700 22px/1.1 inherit; font-family: inherit; color: var(--ink); background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 3px 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; } /* a BUTTON (owner 2026-11-08): the name itself switches focus; 22px = 1.5× the old wordmark */
+.bp-top-name-txt:hover { color: var(--accent); border-color: var(--accent); }
+.bp-top-name-caret { flex: 0 0 auto; width: auto; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 7px; font-size: 22px; line-height: 1; color: var(--ink-dim); cursor: pointer; } /* ⚙ settings · ▾ switcher · ✎ rename — 22px = 1.5× the old 15px (owner 2026-11-08) */
+.bp-top-name-caret:hover { color: var(--accent); border-color: var(--line); }
+/* A top-bar meter (plan usage, session context): a tiny legend with its reading and an end mark over a thin bar. Deliberately NOT a
+   button surface: no border, no fill, so it reads as a gauge beside the real buttons. */
+.bp-mt { box-sizing: border-box; display: inline-flex; flex-direction: column; justify-content: center; gap: 5px; width: 124px; height: 32px; margin: 0; padding: 0 2px; background: none; border: 0; font-family: inherit; color: var(--ink-dim); cursor: default; }
+button.bp-mt { cursor: pointer; }
+button.bp-mt:hover .bp-mt-leg > span:first-child, button.bp-mt:focus-visible .bp-mt-leg > span:first-child { color: var(--accent); }
+.bp-mt-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 9px; font-weight: 700; line-height: 1; letter-spacing: .08em; text-transform: uppercase; }
+.bp-mt-leg { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.bp-mt-val, .bp-mt .bp-usage-mini-pct { font-family: inherit; color: var(--ink); letter-spacing: 0; font-size: 10px; font-weight: 700; line-height: 1; min-width: 0; text-align: left; font-variant-numeric: tabular-nums; }
+.bp-mt-val:empty { display: none; }
+.bp-mt-max { letter-spacing: .02em; opacity: .8; }
+.bp-mt-bar, .bp-mt .bp-usage-mini-bar { position: relative; display: block; width: auto; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.bp-mt-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 3px; background: var(--ok); transition: width .5s ease, background-color .3s ease; }
+.bp-cx[data-lvl="warm"] .bp-mt-fill { background: var(--warn); }
+.bp-cx[data-lvl="hot"] .bp-mt-fill { background: #e5484d; }
+.bp-cx[data-lvl="hot"] .bp-mt-val { color: #e5484d; }
+.bp-top .bp-usage-mini-slot { flex: 0 0 auto; display: inline-flex; align-items: center; margin-right: 6px; }
+.bp-top .bp-usage-mini-slot:empty { display: none; }
+.bp-top.bp-no-usage .bp-usage-mini-slot { display: none; } /* set by placeCx (app.js) when the name needs the room */
+/* Right of the project title (top bar): the context meter (legend + 1M mark over a bar) and the Compact button (plunger mascot + label).
+   Just left of the username; both are 32px tall, the title button's own height, and share its surface. */
+.bp-top-cx { flex: 0 0 auto; display: inline-flex; align-items: center; }
+.bp-top-cx:empty, .bp-top-proj:empty { display: none; }
+/* the project's own controls (issues, host, seat, model, upgrade), right of its name: the old second toolbar row, now inside the top bar */
+.bp-top-proj { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; }
+.bp-top .bp-head-top { flex: 0 1 auto; min-width: 0; margin: 0; gap: 8px; }
+.bp-top .bp-head-top .bp-head-right { margin-left: 0; gap: 8px; }
+.bp-cx[data-off] { display: none !important; }
+.bp-left-cx:has(> .bp-cx[data-off]) { display: none; }
+.bp-cx { flex: 0 0 auto; display: inline-flex; align-items: stretch; gap: 10px; height: 32px; font-family: inherit; }
+.bp-cx-split { box-sizing: border-box; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; }
+.bp-cx-split { position: relative; display: inline-flex; align-items: stretch; overflow: visible; }
+.bp-cx-btn, .bp-cx-more { background: none; border: 0; margin: 0; }
+.bp-cx-more { display: inline-flex; align-items: center; padding: 0 9px; border-left: 1px solid var(--line); border-radius: 0 7px 7px 0; color: var(--ink-dim); font-size: 11px; line-height: 1; cursor: pointer; }
+.bp-cx-more:hover, .bp-cx-more:focus-visible, .bp-cx-more[aria-expanded="true"] { color: var(--accent); background: var(--accent-dim); }
+.bp-cx-caret { display: block; width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; }
+.bp-cx-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 120; min-width: 250px; max-width: 340px; display: flex; flex-direction: column; padding: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.4); }
+.bp-cx-menu[hidden] { display: none; }
+.bp-cx-seat { display: flex; flex-direction: column; gap: 2px; padding: 6px 10px 8px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
+.bp-cx-seat-row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; opacity: .45; }
+.bp-cx-seat-row.on { font-weight: 700; opacity: 1; }
+.bp-cx-seat-v { font-variant-numeric: tabular-nums; }
+.bp-cx-repo.warn { color: var(--ink); }
+.bp-cx[data-seat2] .bp-cx-meter, .bp-cx[data-seat2] .bp-cx-split:not(.bp-cx-stopsplit) { display: none; }
+.bp-cx-merge { display: none; align-items: center; padding: 0 12px; border: 1px solid var(--warn, #c9a227); border-radius: 8px; color: var(--warn, #c9a227); font-size: 12px; font-weight: 700; letter-spacing: .04em; white-space: nowrap; cursor: default; }
+.bp-cx[data-seat2="merge"] .bp-cx-merge { display: inline-flex; }
+.bp-cx-stop { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px 0 7px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.bp-cx-stop:hover, .bp-cx-stop:focus-visible { border-color: var(--bad); color: var(--bad); }
+/* Stop is a split button like Compact: the button stops at once, the caret opens its choices. The frame belongs to the split. */
+.bp-cx-stopsplit .bp-cx-stop { border: 0; background: none; border-radius: 7px 0 0 7px; }
+.bp-cx-stopsplit:hover, .bp-cx-stopsplit:focus-within { border-color: var(--bad); }
+.bp-cx-stopsplit .bp-cx-more:hover, .bp-cx-stopsplit .bp-cx-more:focus-visible, .bp-cx-stopsplit .bp-cx-more[aria-expanded="true"] { color: var(--bad); background: none; }
+.bp-cx-check { display: flex; align-items: center; gap: 8px; margin-top: 4px; padding: 8px 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--ink); cursor: pointer; }
+.bp-cx-check input { margin: 0; }
+.bp-cx-noclose { flex-direction: column; align-items: flex-start; gap: 3px; cursor: default; }
+.bp-cx-noclose-t { font-weight: 600; }
+.bp-cx-noclose-h { color: var(--ink-dim); line-height: 1.35; white-space: normal; }
+.bp-cx-item { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 8px 10px; background: none; border: 0; border-radius: 7px; text-align: left; font-family: inherit; color: var(--ink); cursor: pointer; }
+.bp-cx-item:hover, .bp-cx-item:focus-visible { background: var(--panel-2); }
+.bp-cx-item-t { font-size: 13px; font-weight: 600; }
+.bp-cx-item-h { font-size: 11px; color: var(--ink-dim); }
+.bp-cx-item-def { margin-left: 8px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px; font-size: 10px; font-weight: 500; color: var(--ink-dim); vertical-align: 1px; }
+.bp-cx-btn { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px 0 6px; border-radius: 7px 0 0 7px; color: var(--ink); font-size: 13px; font-weight: 600; line-height: 1; font-family: inherit; cursor: pointer; }
+.bp-cx-btn:hover, .bp-cx-btn:focus-visible { color: var(--accent); background: var(--accent-dim); }
+.bp-cx-split:hover, .bp-cx-split:focus-within { border-color: var(--accent); }
+.bp-cx-btn:disabled { opacity: .55; cursor: progress; }
+.bp-cx-face { display: inline-flex; width: 24px; height: 24px; align-items: center; justify-content: center; font-size: 16px; line-height: 1; pointer-events: none; overflow: hidden; }
+/* the Compact icon: just the plunger (a detonator box and its T handle). Still at rest; under the pointer or focus the handle pumps and sparks flash. */
+.bp-plg { display: block; overflow: visible; }
+.bp-plg-box { fill: #e5484d; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
+.bp-plg-label { fill: #fff; opacity: .92; }
+.bp-plg-shaft { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.bp-plg-bar { fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; }
+.bp-plg-sparks { fill: none; stroke: #f5a524; stroke-width: 1.6; stroke-linecap: round; opacity: 0; }
+.bp-plg-handle { animation: bp-plg-push 1.1s cubic-bezier(.5, 0, .3, 1) infinite; }
+.bp-plg-sparks { animation: bp-plg-spark 1.1s linear infinite; transform-origin: 12px 8px; }
+@keyframes bp-plg-push { 0%, 18% { transform: translateY(-1.5px); } 42%, 70% { transform: translateY(4.5px); } 100% { transform: translateY(-1.5px); } }
+@keyframes bp-plg-spark { 0%, 40% { opacity: 0; transform: scale(.5); } 48% { opacity: 1; transform: scale(1); } 72% { opacity: 0; transform: scale(1.35); } 100% { opacity: 0; transform: scale(.5); } }
+@media (prefers-reduced-motion: reduce) { .bp-plg-handle, .bp-plg-sparks { animation: none; } }
+@media (max-width: 720px) { .bp-mt { width: 76px; } .bp-mt-max { display: none; } }
+/* Compact and Stop: the icon always, the label only where the top bar has room for it. No width breakpoint: placeCx (app.js) measures
+   the bar and sets data-fit = full | icons | drawer on the group. */
+.bp-cx[data-fit="icons"] .bp-cx-btn-t, .bp-cx[data-fit="icons"] .bp-cx-stop-t { display: none; }
+.bp-cx[data-fit="icons"] .bp-cx-btn { padding: 0 5px; }
+.bp-cx[data-fit="icons"] .bp-cx-stop { padding: 0 6px; }
+.bp-stopsign { display: block; flex: none; }
+.bp-stopsign path { fill: #e5484d; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
+/* The group does not fit the top bar (data-fit=drawer): it sits at the top of the ☰ panel: the meter on its own full row, Compact and Stop under it with their labels (there is room), the menu as wide as the drawer. */
+.bp-left-cx { flex: none; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.bp-left-cx:empty { display: none; }
+.bp-left-cx .bp-cx { position: relative; display: flex; flex-wrap: wrap; width: 100%; height: auto; row-gap: 8px; }
+.bp-left-cx .bp-cx-meter { flex: 0 0 100%; width: auto; }
+.bp-left-cx .bp-cx-split, .bp-left-cx .bp-cx-stop, .bp-left-cx .bp-cx-merge { height: 32px; }
+.bp-left-cx .bp-cx-stopsplit { margin-left: auto; }
+.bp-left-cx .bp-mt-max { display: inline; }
+.bp-left-cx .bp-cx-split { position: static; }
+.bp-left-cx .bp-cx-menu { left: 0; right: 0; min-width: 0; max-width: none; }
+.bp-left-cx .bp-cx-btn-t, .bp-left-cx .bp-cx-stop-t { display: inline; }
+.bp-left-cx .bp-cx-btn { padding: 0 10px 0 6px; }
+.bp-left-cx .bp-cx-stop { padding: 0 10px 0 7px; }
+.bp-top .who { display: inline-flex; align-items: center; gap: 6px; width: auto; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 3px 8px; color: var(--ink-dim); font: inherit; cursor: pointer; } /* username = settings button */
+.bp-top .who:hover { border-color: var(--accent); color: var(--ink); }
+.bp-top .bp-who-gear { font-size: 14px; line-height: 1; }
+/* ⚙ Settings (owner 2026-12-21): a category rail beside ONE category; .narrow (set by measuring the pane) = one collapsible list.
+   Groups are a plain title over a card of rows; a row = name + sentence left, value + one control right. Sentence case, no all-caps. */
+.bp-right.bp-right--fill:has(> .bp-stg) { padding: 0; } /* the rail and the category reach the pane's edges */
+.bp-stg-pill { display: inline-block; padding: 3px 11px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-dim); font-size: 12.5px; font-weight: 700; line-height: 1.3; }
+.bp-stg-pill.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.bp-amz-note { color: var(--ink-dim); font-size: 13px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
+.bp-amz-form { display: flex; flex-direction: column; gap: 10px; }
+.bp-amz-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-dim); }
+.bp-amz-field select, .bp-amz-input { font-size: 16px; padding: 8px 10px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; width: 100%; box-sizing: border-box; }
+.bp-top a { color: var(--accent); text-decoration: none; }
+.bp-menu { position: relative; background: transparent; border: 0; color: var(--ink); font-size: 18px; line-height: 1; padding: 2px 4px; cursor: pointer; width: auto; }
+.bp-menu:hover { color: var(--accent); border-color: transparent; }
+/* "needs you" count on ☰ while the left panel (the SESSIONS cards) is out of sight: a closed phone drawer or a collapsed desktop panel. */
+.bp-menu-badge { position: absolute; top: -4px; right: -8px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--warn, #fbbf24); color: #1a1600; font: 600 10px/16px system-ui, sans-serif; text-align: center; pointer-events: none; }
+
+.bp-main { flex: 1; display: flex; min-height: 0; }
+/* Claude usage bars — two full-width bars pinned to the bottom of the left sidebar
+   (margin-top:auto), just above the fixed build chip (margin-bottom clears it). Each
+   bar plots BOTH usage and elapsed-time as a pace indicator: a gray segment (0 → the
+   smaller of the two) then a colored band (smaller → larger) — GREEN when time is
+   ahead of usage (headroom), RED when usage is ahead of time (burning too fast). The
+   window's start (date+time) sits far-left and its end far-right (right label trimmed
+   per window: 5-hour → time only, weekly → date only). Colors are LIGHT so the dark
+   labels stay readable. Widths/color set in JS (setBar). */
+.bp-usage { flex: 0 0 auto; margin-top: auto; margin-bottom: 30px; display: flex; flex-direction: column; gap: 6px; width: 100%; cursor: pointer; }
+.bp-usage-tier { flex: 1 1 0; text-align: center; padding: 3px 0; border-radius: 6px; font: 600 10px/1.4 system-ui, sans-serif; letter-spacing: .3px; background: rgba(255,255,255,.06); color: #9ca3af; }
+.bp-left { width: var(--left-w, 320px); flex: none; border-right: 1px solid var(--line); overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 6px; background: var(--panel); }
+.bp-right { flex: 1; min-width: 0; overflow: auto; padding: 16px 20px; display: flex; flex-direction: column; }
+.bp-resizer { width: 6px; flex: none; cursor: col-resize; background: transparent; }
+.bp-resizer:hover, .bp-resizer.active { background: var(--accent-dim); }
+.bp-backdrop { display: none; }
+.bp-main.left-collapsed > .bp-left, .bp-main.left-collapsed > .bp-resizer { display: none; }
+
+/* The bar keeps the height the mascot slot used to give it (48 px, 36 px at ≤640 px) — nothing in it may change that. */
+@media (max-width: 640px) { .bp-top { min-height: calc(52px + env(safe-area-inset-top, 0px)); } }
+@media (max-width: 760px) {
+	.bp-resizer { display: none; }
+	.bp-left {
+		position: fixed; top: calc(41px + env(safe-area-inset-top, 0px)); left: 0; bottom: 0; z-index: 50;
+		width: 86vw; max-width: 340px;
+		transform: translateX(-100%); transition: transform .2s ease;
+		box-shadow: 2px 0 24px rgba(0, 0, 0, .55);
+	}
+	.bp-main.drawer-open > .bp-left { transform: none; }
+	/* collapse is a wide-only concept — on narrow the drawer governs visibility */
+	.bp-main.left-collapsed > .bp-left { display: flex; transform: translateX(-100%); }
+	.bp-main.left-collapsed.drawer-open > .bp-left { transform: none; }
+	.bp-backdrop { display: block; position: fixed; inset: calc(41px + env(safe-area-inset-top, 0px)) 0 0 0; z-index: 40; background: rgba(0, 0, 0, .45); opacity: 0; pointer-events: none; transition: opacity .2s; }
+	.bp-main.drawer-open > .bp-backdrop { opacity: 1; pointer-events: auto; }
+	.bp-right { padding: 12px 14px; }
+	/* keep the top bar one row: drop the (long) email — the ⚙ settings button + log out stay */
+	.bp-top .bp-who-name { display: none; }
+	/* …and the usage meter (still in the drawer's sidebar bars) — the room goes to the name */
+	.bp-top .bp-usage-mini-slot { display: none; }
+}
+
+input, textarea, button, select {
+	font: inherit; color: inherit;
+	background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+}
+input, textarea, select { width: 100%; padding: 7px 9px; }
+/* the 100%/padding above is for text fields — a checkbox stretched by it renders as a
+   huge empty box between the tick and its label (the bp-ask "pin" rider was the victim) */
+input[type=checkbox] { width: auto; padding: 0; margin: 0; flex: 0 0 auto; accent-color: var(--accent); }
+textarea { resize: vertical; }
+button { cursor: pointer; padding: 6px 10px; width: auto; }
+button:hover { border-color: var(--accent); }
+
+.bp-sec-label { font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: var(--ink-dim); margin: 8px 2px 2px; }
+.bp-sec-head { display: flex; align-items: center; justify-content: space-between; }
+.bp-gear { background: transparent; border: 0; color: var(--ink-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 4px; width: auto; }
+.bp-gear:hover { color: var(--accent); }
+.bp-browse-row { display: flex; align-items: center; gap: 6px; }
+.bp-browse-row select { flex: 1; min-width: 0; }
+
+/* search results */
+
+/* today card */
+.today-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; background: var(--panel-2); }
+.today-card:hover { border-color: var(--accent); }
+.today-card.sel { border-color: var(--accent); background: var(--accent-dim); }
+.today-head { display: flex; align-items: baseline; gap: 8px; }
+.today-title { font-weight: 600; }
+.today-date { color: var(--ink-dim); font-size: 12px; }
+.today-prev { color: var(--ink-dim); font-size: 12px; margin-top: 4px; max-height: 34px; overflow: hidden; }
+
+.bp-newtodo-m { height: auto; max-width: 520px; }
+.bp-newtodo-mic { align-self: center; font-size: 18px; padding: 10px 22px; }
+.bp-newtodo-or { text-align: center; color: var(--ink-dim); font-size: 13px; }
+.bp-newtodo-q { resize: vertical; font-family: inherit; }
+.bp-faq { height: auto; max-height: 100%; max-width: 640px; }
+/* voice quick-ask button in the top bar, beside the Journal title */
+.bp-ask { width: auto; flex: 0 0 auto; margin-left: 12px; padding: 5px 12px; font-size: 13px; font-weight: 600; line-height: 1; background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 7px; cursor: pointer; touch-action: manipulation; white-space: nowrap; }
+.bp-ask:hover { border-color: var(--accent); }
+.bp-ask.rec { background: #b3261e; border-color: #b3261e; color: #fff; animation: bp-mic-pulse 1s ease-in-out infinite; }
+.bp-ask.busy { opacity: .7; }
+/* Compact Claude-usage meter in the top bar, right of Ask — a small always-visible
+   mirror of the sidebar usage bars (which hide inside the drawer on mobile). Shows
+   the binding window's utilization as a mini bar + %. Fed by initUsageWatch. */
+.bp-usage-mini { flex: 0 0 auto; touch-action: manipulation; } /* the plan-usage meter in the top bar: look = .bp-mt */
+/* manual "renew Claude login" trigger under the tier row (the expiry banner only shows
+   near expiry — this forces a fresh login any time, e.g. after a plan upgrade) */
+@keyframes bp-mic-pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(179,38,30,.6); } 50% { box-shadow: 0 0 0 5px rgba(179,38,30,0); } }
+
+.bp-pa-menu { z-index: 260; } /* above the Settings modal */
+.todo { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); cursor: pointer; }
+.todo { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); cursor: pointer; }
+.todo.sel { border-color: var(--accent); background: var(--accent-dim); }
+.todo.dragging { opacity: .4; }
+.todo.dropbefore { box-shadow: 0 -2px 0 var(--accent); }
+.todo.done .title { text-decoration: line-through; color: var(--ink-dim); }
+.todo .title { flex: 1; }
+
+/* right page */
+/* Single row (like the terminal footer .term-keys) so the session controls stay
+   on ONE line instead of wrapping to 3-4 rows. Children don't shrink and the row
+   never scrolls or clips: bpOverflow (app.js) moves whatever can't fit into the
+   far-right ⋯ dropdown, which only exists while something is in it. */
+/* flex: none is load-bearing: .bp-head lives in the .bp-right flex COLUMN, and its
+   overflow-x (the horizontal button scroll) zeroes the flex auto-minimum — so in a
+   clipped view (todo/project split) a LONG chat inflates the split's flex basis and
+   the shrink math mashed the whole header row to a sliver (Brave mobile, 2026-08-04).
+   Never let fixed chrome rows shrink; the split (min-height: 0) absorbs the deficit. */
+.bp-head { flex: none; display: flex; align-items: center; gap: 12px; margin-bottom: 10px; overflow: hidden; }
+.bp-head > * { flex: 0 0 auto; }
+/* ⋯ overflow (bpOverflow): the button rides every toolbar's far right, shown only
+   while the dropdown holds something. Base look = the compact head buttons; the
+   key bars / RTE / ToDo.txt bar pass their own button class, which wins below.
+   The menu is position:fixed (escapes the bars' overflow:hidden) but a CHILD of
+   the bar, so moved items keep their ancestor-scoped styles and closest() hooks. */
+.bp-ovf-btn { flex: 0 0 auto; margin-left: auto; font: 600 14px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 5px 9px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: 6px; cursor: pointer; }
+.bp-ovf-btn:hover { border-color: var(--accent); }
+.bp-ovf-menu { position: fixed; z-index: 100; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 8px; max-height: 70vh; max-width: calc(100vw - 16px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.35); }
+.bp-ovf-menu[hidden] { display: none; } /* beat our display:flex (UA [hidden] loses otherwise) */
+.bp-ovf-menu > * { margin-left: 0 !important; margin-right: 0 !important; flex: 0 0 auto; } /* moved items drop their bar spacers (margin-left:auto pushers) */
+.bp-ovf-menu .status, .bp-ovf-menu .bp-autosave { color: var(--ink-dim); font-size: 12px; } /* status texts keep their look outside their group */
+.bp-head h2 { font-size: 16px; margin: 0; }
+.bp-extlink, .bp-head a { color: var(--accent); text-decoration: none; font-size: 13px; margin-left: auto; }
+/* The page opened over plain http (not localhost): one card instead of the app (app.js, top). */
+.bp-insecure { max-width: 520px; margin: 12vh auto 0; padding: 24px 28px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; color: var(--ink); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+.bp-insecure h1 { margin: 0 0 10px; font-size: 20px; }
+.bp-insecure p { margin: 0 0 14px; color: var(--ink-dim); }
+.bp-insecure a { color: var(--accent); overflow-wrap: anywhere; }
+@media (max-width: 600px) { .bp-insecure { margin: 6vh 12px 0; padding: 18px; } }
+.bp-empty, .bp-spinner { color: var(--ink-dim); padding: 20px 2px; }
+.bp-todo-acts { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; } /* one row — overflow → the head's ⋯ */
+.bp-todo-act { font: 600 11px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 6px 9px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: 6px; cursor: pointer; touch-action: manipulation; }
+.bp-todo-act:hover { border-color: var(--accent); }
+.bp-todo-act:active { background: var(--accent-dim); border-color: var(--accent); }
+.bp-todo-acts .status { color: var(--ink-dim); font-size: 12px; }
+kbd { background: var(--panel-2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; font-size: 11px; }
+
+/* well sections / chat */
+.well-section { margin-top: 16px; }
+.well-section h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--ink-dim); margin: 0 0 6px; }
+.msg-body p { margin: 0 0 .5em; }
+/* rendered markdown (mdToHtml) — chat answers + streaming pending + RTE bodies */
+.msg pre, .msg-body pre, .bp-rte-body pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 0 0 .5em; overflow-x: auto; white-space: pre; }
+.msg pre code, .msg-body pre code, .bp-rte-body pre code { background: none; border: 0; padding: 0; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.msg code, .msg-body code, .bp-rte-body code { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font: .92em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.msg ul, .msg ol, .msg-body ul, .msg-body ol { margin: 0 0 .5em; padding-left: 1.4em; white-space: normal; }
+.msg blockquote, .msg-body blockquote, .bp-rte-body blockquote { margin: 0 0 .5em; padding: 2px 10px; border-left: 3px solid var(--accent); color: var(--ink-dim); }
+/* Content links (chat answers incl. Sources lists, attachment links): the UA default
+   dark blue is unreadable on the dark theme — always use the light accent. */
+.msg a, .msg-body a, .welllink { color: var(--accent); }
+.msg table, .msg-body table, .bp-rte-body table { border-collapse: collapse; margin: 0 0 .5em; display: block; overflow-x: auto; white-space: normal; }
+.msg th, .msg td, .msg-body th, .msg-body td, .bp-rte-body th, .bp-rte-body td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; }
+.msg th, .msg-body th, .bp-rte-body th { background: var(--panel); }
+/* Login-needed prompts: chat auth-failure row + stuck-terminal banner. */
+.chat-login-row { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; padding: 8px 10px; border: 1px solid #8a6d3b; border-radius: 8px; background: #2b2415; }
+.term-login-btn { font: 600 12px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 6px 10px; border: 1px solid #d4a017; background: #3a2f14; color: #ffd75e; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.bp-login-exp { flex: 0 0 auto; align-self: center; margin-left: 4px; padding: 2px 7px; border: 1px solid #d4a017; border-radius: 10px; background: #3a2f14; color: #ffd75e; font: 600 11px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; white-space: nowrap; cursor: help; }
+.chat-input { display: flex; gap: 6px; margin-top: 8px; }
+.chat-mic { flex: 0 0 auto; white-space: nowrap; font-weight: 600; }
+
+/* todo detail: resizable split — body pane (top) / Claude session pane (bottom) */
+.bp-right--split { overflow: hidden; overflow: clip; } /* the split owns the scrolling; clip = keyboard reveal can't wedge it */
+.td-split { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.td-pane { overflow: auto; min-height: 0; }
+.td-body { flex: 0 0 var(--body-h, 50%); display: flex; flex-direction: column; }
+.td-session { flex: 1 1 0; display: flex; flex-direction: column; }
+.td-body .bp-rte { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 120px; }
+.td-body .bp-rte-body { flex: 1 1 auto; min-height: 80px; }
+.td-session .well-section { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; margin-top: 10px; }
+.td-session .chatlog { flex: 1 1 auto; max-height: none; min-height: 60px; }
+/* splitter bar */
+.td-splitter { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding: 3px 4px; margin: 4px 0; cursor: row-resize; user-select: none; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--panel); }
+/* While a splitter/resizer drag is live, iframes must not eat mouse events —
+   the ttyd terminal iframe otherwise swallows mousemove (drag "drops" on fast
+   mousing) and mouseup (drag never ends → pane "sticks" to the mouse). */
+.bp-dragging iframe { pointer-events: none; }
+.td-grip { flex: 1 1 auto; height: 6px; border-radius: 3px; background: repeating-linear-gradient(90deg, var(--line) 0 14px, transparent 14px 22px); opacity: .6; }
+.td-splitter:hover .td-grip { opacity: 1; }
+.td-split-btns { flex: 0 0 auto; display: flex; gap: 4px; }
+.td-split-btn { font: 600 10px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 4px 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink-dim); border-radius: 5px; cursor: pointer; }
+.td-split-btn:hover { color: var(--ink); border-color: var(--accent); }
+.td-split-btn.active { color: var(--ink); background: var(--accent-dim); border-color: var(--accent); }
+/* collapse modes */
+.td-split.mode-body .td-session { display: none; }
+.td-split.mode-body .td-body { flex: 1 1 auto; }
+.td-split.mode-session .td-body { display: none; }
+.td-split.mode-session .td-session { flex: 1 1 auto; }
+/* project pane: ToDo.txt editor in the body pane + terminal in the session pane */
+.td-body { position: relative; } /* anchor the task command menu */
+.ptodo-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 0 0 6px; flex-wrap: nowrap; overflow: hidden; } /* one row — overflow → ⋯ */
+.ptodo-bar > * { flex: 0 0 auto; }
+.ptodo-act { font: 600 11px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 5px 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: 6px; cursor: pointer; touch-action: manipulation; }
+/* Save-success flash: the 💾 button briefly becomes a green ✓ (flashSave in app.js). */
+.save-ok { color: var(--done) !important; border-color: var(--done) !important; font-weight: 700; }
+/* The project's steps as rows (renderProjectSteps): the child tasks of the project's task. One line per step: fold arrow, finish box,
+   title (opens the task), a flag (dropped / the seat that holds it) and, on the row under the pointer or the focus, the send button. */
+.psteps-bar .psteps-add { flex: 1 1 120px; min-width: 80px; font: 13px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 5px 8px; color: var(--ink); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }
+/* A short window: the body pane gives way first, so the terminal keeps a few rows above its key bar. */
+.td-split > .td-body { flex-shrink: 1; }
+.td-split > .td-session:has(.term-wrap) { min-height: min(170px, 100%); }
+/* Narrow-screen pane tabs (ToDo | AI) — top of the split. Hidden on wide
+   screens, where the draggable splitter (with its ▲ ToDo / ▼ AI buttons)
+   handles pane sizing instead. */
+.td-tabs { display: none; }
+/* A todo with no chat (calendar 1c): the notes fill the pane, no splitter, no ToDo|AI tabs; its bar (Chat, calendar, Add to today, Schedule event, maximize) is the split's last row */
+.td-split.no-chat .td-splitter, .td-split.no-chat .td-tabs, .td-split.no-chat .td-session { display: none; }
+.td-solo-keys { flex: 0 0 auto; }
+.td-solo-keys .td-max-btn { margin-left: 0; }
+@media (max-width: 760px) {
+	.td-splitter { display: none; }                    /* mid-screen toggles replaced by the top tabs */
+	.td-tabs { display: flex; flex: 0 0 auto; gap: 0; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+	.td-tab { flex: 1 1 50%; padding: 10px 0; font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--panel-2); color: var(--ink-dim); border: none; cursor: pointer; touch-action: manipulation; }
+	.td-tab + .td-tab { border-left: 1px solid var(--line); }
+	.td-tab.active { background: var(--accent-dim); color: var(--ink); }
+	/* Keep the chat's input + key toolbar pinned & visible when a tab is active:
+	   the pane itself must NOT scroll (or it scrolls the toolbar off as the mobile
+	   keyboard shrinks the viewport) — only the chat log scrolls, shrinking to 0
+	   so the input row and toolbar always sit at the bottom of the visible area. */
+	.td-split.mode-session .td-session { overflow: hidden; overflow: clip; }
+	.td-session .chatlog { min-height: 0; }
+	.td-session .chat-input, .td-session .chat-keys { flex: 0 0 auto; }
+	.td-session .chat-input textarea { min-height: 40px; }
+}
+.welllink { display: inline-block; padding: 4px 8px; color: var(--accent); text-decoration: none; border: 1px solid var(--line); border-radius: 6px; margin: 2px 4px 2px 0; }
+
+/* gitlab issues */
+.issues { display: flex; flex-direction: column; gap: 6px; }
+.issue { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); text-decoration: none; color: var(--ink); }
+.issue:hover { border-color: var(--accent); }
+
+/* issue-count button + modal */
+.bp-issues-btn { width: auto; flex: 0 0 auto; padding: 5px 10px; font-size: 12px; font-weight: 600; background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.bp-issues-btn:hover { border-color: var(--accent); }
+.bp-modal-ov { position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; padding: 16px; }
+/* fills the screen minus the overlay's 16px margin; capped wide so it's not silly on desktop */
+.bp-modal { width: 100%; max-width: 760px; height: 100%; max-height: 100%; display: flex; flex-direction: column; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+.bp-modal-head { display: flex; align-items: center; gap: 10px; }
+.bp-modal-title { font-weight: 600; }
+.bp-modal-x { margin-left: auto; width: auto; background: transparent; border: 0; color: var(--ink-dim); font-size: 16px; cursor: pointer; }
+.bp-modal-x:hover { color: var(--ink); }
+.bp-modal-list { display: flex; flex-direction: column; gap: 6px; overflow: auto; min-height: 0; }
+.bp-modal-empty { color: var(--ink-dim); padding: 6px 2px; }
+/* app-native confirm/prompt (bpConfirm/bpPrompt) — compact, not the full-screen modal */
+.bp-modal.bp-ask { height: auto; max-height: calc(100% - 32px); max-width: 460px; gap: 12px; }
+.bp-ask-body { white-space: pre-wrap; color: var(--ink); line-height: 1.45; overflow: auto; min-height: 0; }
+.bp-ask-input { font-size: 16px; padding: 8px 10px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; width: 100%; box-sizing: border-box; }
+.bp-ask-check { display: flex; align-items: flex-start; gap: 8px; color: var(--ink); font-size: 14px; line-height: 1.35; cursor: pointer; user-select: none; }
+.bp-ask-check input { flex: 0 0 auto; margin-top: 2px; }
+.bp-ask-check-text { flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+/* select rider: label text left, dropdown sized to content (kill the global width:100%) */
+.bp-ask-select { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--ink); font-size: 14px; }
+.bp-ask-select select { width: auto; flex: 0 1 auto; min-width: 0; }
+.bp-ask-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.bp-ask-btn { padding: 8px 16px; font-weight: 600; cursor: pointer; }
+.bp-ask-ok { border-color: var(--accent); }
+.bp-ask-ok.danger { background: #d32f2f; color: #fff; border-color: #d32f2f; }
+.bp-ask-alt.danger { color: var(--bad); border-color: var(--bad); }
+/* quick-switcher (Cmd/Ctrl+K) — palette near the top, type-to-filter */
+.bp-switcher { width: 100%; max-width: 520px; align-self: flex-start; margin-top: 8vh; max-height: calc(100% - 16vh); display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+.bp-switcher-top { display: flex; gap: 6px; align-items: stretch; flex: none; }
+.bp-switcher-top .bp-switcher-input { flex: 1 1 auto; min-width: 0; }
+.bp-switcher-input { font-size: 16px; padding: 10px 12px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; }
+.bp-switcher-list { overflow: auto; min-height: 0; display: flex; flex-direction: column; gap: 2px; }
+.bp-switcher-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; min-height: 40px; box-sizing: border-box; border-radius: 8px; cursor: pointer; }
+.bp-switcher-row.sel { background: var(--accent); color: #fff; }
+.bp-switcher-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-switcher-sec { color: var(--ink-dim); font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 8px 10px 2px; }
+.bp-switcher-title { display: flex; flex-direction: column; min-width: 0; }
+.bp-switcher-prev { color: var(--ink-dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-switcher-row.sel .bp-switcher-prev, .bp-switcher-row.sel .bp-switcher-sec { color: inherit; opacity: .85; }
+.bp-switcher-face { flex: 0 0 auto; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; }
+.bp-switcher-empty { color: var(--ink-dim); padding: 8px 10px; }
+.bp-copy-ta { width: 100%; flex: 1 1 auto; min-height: 120px; font: 13px/1.4 ui-monospace, Menlo, Consolas, monospace; resize: vertical; }
+.bp-issue-link { display: flex; align-items: baseline; gap: 10px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); text-decoration: none; color: var(--ink); }
+.bp-issue-link:hover { border-color: var(--accent); }
+.bp-issue-iid { color: var(--ink-dim); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.bp-issue-title { flex: 1; min-width: 0; }
+.bp-issue-labels { flex: 0 0 auto; font-size: 10px; color: var(--ink); background: var(--accent-dim); border-radius: 4px; padding: 1px 6px; }
+
+.toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--line); padding: 8px 14px; border-radius: 8px; }
+.toast.err { border-color: var(--bad); color: var(--bad); }
+/* bpWait — centered progress card for the slow 🛑 flows; no backdrop, so the page stays usable around it */
+.bp-wait { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 190; max-width: min(92vw, 420px); display: flex; align-items: center; gap: 10px; background: var(--panel-2); color: var(--ink); border: 1px solid var(--accent); border-radius: 10px; padding: 14px 18px; font-size: 15px; box-shadow: 0 6px 24px rgba(0,0,0,.35); }
+.bp-wait .bp-navspin { width: 18px; height: 18px; }
+.bp-wait-msg { line-height: 1.35; }
+
+.claw-host { width: auto; flex: 0 0 auto; font-size: 12px; padding: 4px 6px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; } /* width:auto beats the global select{width:100%} — size to the host name */
+.term-att { background: transparent; border: 1px solid transparent; cursor: pointer; font-size: 14px; line-height: 1; padding: 3px 6px; }
+.term-att:hover { border-color: var(--accent); border-radius: 6px; }
+.term-att.on, .term-key.on { border-color: var(--accent); color: var(--accent); }
+/* ⬆ upgrade-Claude: grows a "heal login" label + amber pill when the session is
+   wedged at a 401/login prompt */
+/* quick-type bar under the terminal: native input → paste+Enter into the term */
+.term-typer { flex: 0 0 auto; display: flex; align-items: flex-end; gap: 6px; padding: 6px; background: var(--panel); border-top: 1px solid var(--line); }
+/* project view: issues dropdown in the header + full-height terminal */
+.bp-head-right { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; justify-content: flex-end; }
+.bp-head-right a { margin-left: 0; }
+.bp-head-sync { margin-left: 0; font-size: 18px; padding: 2px 4px; } /* ⟳ left of the host selector (not scoped to .bp-head-right — keeps its size inside the ⋯ menu) */
+/* journal day-navigation + autosave status */
+.bp-daynav { display: flex; gap: 4px; }
+.bp-navbtn { font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 5px 9px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: 6px; cursor: pointer; width: auto; }
+.bp-navbtn:hover:not(:disabled) { border-color: var(--accent); color: var(--ink); }
+.bp-navbtn:disabled { opacity: .4; cursor: default; }
+/* day-switch spinner — reserves space so the nav buttons never shift */
+.bp-navspin { width: 14px; height: 14px; flex: 0 0 auto; align-self: center; box-sizing: border-box; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; opacity: 0; }
+.bp-navspin.on { opacity: 1; animation: bp-spin .7s linear infinite; }
+.bp-autosave { margin-left: auto; color: var(--ink-dim); font-size: 12px; white-space: nowrap; }
+/* journal: editor fills the panel (no Save button — autosave on blur) */
+/* ⤢ whole-tab pane MAXIMIZE (.td-max-btn rides each pane's toolbar; see setPaneMax):
+   the top bar, left panel, view head/title/links, tabs, splitter and the OTHER
+   pane all hide, .bp-right padding drops to a hairline, and the pane keeps just
+   its own toolbar — where the same button now reads ⤡ (shrink). Placed AFTER the
+   narrow media block so its display rules win the specificity ties there. */
+.td-max-btn { display: none; }
+.td-split .td-max-btn { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; margin-left: auto; padding: 4px 8px; font-size: 14px; line-height: 1; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink-dim); border-radius: 6px; cursor: pointer; }
+.td-split .td-max-btn:hover { color: var(--ink); border-color: var(--accent); }
+.term-keys-name { display: none; flex: 0 0 auto; max-width: 50%; align-self: center; padding: 0 6px 0 2px; font-size: 13px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-keys .td-max-btn { margin-left: 0; } /* ⤢ ends the right-hand button group (📎 … 🩺 ⤢), never alone across a gap: a second auto margin would split the free space */
+.term-keys-sp { flex: 1 1 0; min-width: 0; } /* the terminal bar's free space: the model picker and 📎 … ⤢ sit right of it */
+#bp-app.bp-max .bp-top, #bp-app.bp-max .bp-left, #bp-app.bp-max .bp-resizer, #bp-app.bp-max .bp-backdrop { display: none; }
+#bp-app.bp-max .bp-right { padding: 2px; }
+#bp-app.bp-max .bp-right > :not(.td-split) { display: none; }     /* head, title, links panel */
+.td-split[data-max] > :not(.td-pane) { display: none; }            /* tabs + splitter */
+.td-split.max-body .td-session, .td-split.max-session .td-body { display: none; }
+.td-split.max-body .td-body, .td-split.max-session .td-session { display: flex; flex: 1 1 auto; }
+.td-split.max-body .td-body > .well-section, .td-split.max-body .td-body > .bp-links { display: none; } /* files + backlinks are chrome */
+.td-split.max-session .td-session .well-section { margin-top: 0; }
+.td-split.max-session .td-session .well-section > h3 { display: none; }
+body.bp-max .bp-ver-chip { display: none; } /* the fixed build chip is chrome too */
+
+.bp-right--fill { overflow: hidden; overflow: clip; }
+.bp-right--fill .bp-rte { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+.bp-right--fill .bp-rte-body { flex: 1 1 auto; min-height: 0; }
+/* on-screen key bar (arrows/esc/tab/^C the phone keyboard lacks) */
+.term-keys { flex: 0 0 auto; display: flex; gap: 5px; padding: 6px; background: var(--panel); border-top: 1px solid var(--line); overflow: hidden; } /* one row — overflow → ⋯ (bpOverflow) */
+.term-key.rec { background: #b3261e; border-color: #b3261e; color: #fff; animation: bp-mic-pulse 1s ease-in-out infinite; }
+.term-key { flex: 0 0 auto; min-width: 40px; padding: 9px 12px; font: 600 14px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); border-radius: 7px; cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.bp-amz-ico { display: inline-flex; flex: none; }
+.chat-model { width: auto; flex: 0 0 auto; margin-left: auto; padding: 6px 8px; font-size: 12px; }
+
+/* contentEditable rich editor (self-contained, same-origin) */
+.bp-rte { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel-2); }
+.bp-rte-toolbar { display: flex; gap: 2px; padding: 5px 6px; background: var(--panel); border-bottom: 1px solid var(--line); overflow: hidden; } /* one row — overflow → ⋯ */
+.bp-rte-toolbar > * { flex: 0 0 auto; }
+.rte-btn { background: transparent; border: 1px solid transparent; color: var(--ink-dim); border-radius: 5px; padding: 3px 9px; font-size: 13px; min-width: 30px; }
+.rte-btn:hover { color: var(--ink); background: var(--accent-dim); border-color: transparent; }
+.rte-btn.rte-b { font-weight: 700; }
+.rte-btn.rte-i { font-style: italic; }
+.bp-rte-body { min-height: 320px; padding: 10px 12px; color: var(--ink); outline: none; overflow: auto; line-height: 1.55; }
+.bp-rte-body:empty::before { content: attr(data-ph); color: var(--ink-dim); }
+.bp-rte-body p { margin: 0 0 .6em; }
+.bp-rte-body a { color: var(--accent); }
+.bp-rte-body blockquote { border-left: 3px solid var(--line); margin: 0 0 .6em 4px; padding-left: 10px; color: var(--ink-dim); }
+.bp-rte-body code { background: var(--bg); padding: 1px 4px; border-radius: 4px; }
+.bp-rte-body ul, .bp-rte-body ol { margin: 0 0 .6em; padding-left: 22px; }
+/* the todo body editor is shorter than the journal one */
+#bp-todo-body { min-height: 200px; }
+

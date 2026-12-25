@@ -1,0 +1,97 @@
+# The SANDBOX HOST stack (docs/design/sandbox-host.md): the machine that runs members' workspaces when they live apart from the app.
+# It holds no secret of ours: no app, no database, no mail gateway, no edge. Only
+#
+#   dockerproxy  the restricted Docker API (server/dockerproxy.js), published on this host's PRIVATE address over mutual TLS; the
+#                app on the other host is its only client (MAM_DOCKER_HOST=https://<address>:2376 + MAM_DOCKER_TLS_* there)
+#   netguard     the sandbox egress guard (server/netguard.js), exactly as in compose.yml
+#   bridges      one-shot: exists only so compose creates the two sandbox bridges (same names and subnets as compose.yml)
+#
+# MAM_SANDBOX_NET here must NOT be the app host's (its app + edge sit on 172.29 bridges of their own): the app host routes this
+# host's range to it (deploy/aws/sandbox_host.tf), and MAM_NETGUARD_APP_HOSTS names who may come in that way.
+# .env here: MAM_APP_IMAGE, MAM_SANDBOX_IMAGE, MAM_DOCKER_GID, MAM_SANDBOXHOST_ADDR (this host's private address), and the same
+# MAM_SANDBOX_* the app host uses (the proxy's policy must match the bodies the app sends). ./certs holds ca.crt, server.crt,
+# server.key (dev/sandbox-host-certs.sh; the key readable by uid 1000). Shipped and started by dev/sandbox-host-deploy.sh.
+name: mam-sandboxhost
+x-logging: &logging { driver: json-file, options: { max-size: "10m", max-file: "5" } }   # every service: at most 50 MB of container log
+services:
+  dockerproxy:   # root-equivalent on this host: the only holder of the Docker socket
+    logging: *logging
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    command: ["node", "server/dockerproxy.js"]
+    userns_mode: "host"   # no effect on a daemon without user-namespace remapping; with it, the docker socket's group needs the host namespace
+    environment:
+      MAM_SANDBOX_IMAGE: ${MAM_SANDBOX_IMAGE:-mam-sandbox:latest}
+      MAM_SANDBOX_PREFIX: ${MAM_SANDBOX_PREFIX:-mam}
+      MAM_SANDBOX_NETWORK: ${MAM_SANDBOX_NETWORK:-mam-sandbox}
+      MAM_SANDBOX_HOMES: ${MAM_SANDBOX_HOMES:-}
+      MAM_SANDBOX_HOMES_DEVICE: ${MAM_SANDBOX_HOMES_DEVICE:-}
+      MAM_SANDBOX_RUNTIME: ${MAM_SANDBOX_RUNTIME:-}
+      MAM_SANDBOX_ID_SHIFT: ${MAM_SANDBOX_ID_SHIFT:-}
+      MAM_SANDBOX_RESOLV: ${MAM_SANDBOX_RESOLV:-}
+      MAM_DOCKER_HOST: unix:///var/run/docker.sock
+      MAM_DOCKERPROXY_PORT: "2376"
+      MAM_DOCKERPROXY_TLS_CA: /certs/ca.crt
+      MAM_DOCKERPROXY_TLS_CERT: /certs/server.crt
+      MAM_DOCKERPROXY_TLS_KEY: /certs/server.key
+    group_add:
+      - "${MAM_DOCKER_GID:-998}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./certs:/certs:ro
+      - /dev/disk/by-label:/dev/disk/by-label:ro   # MAM_SANDBOX_HOMES_DEVICE=LABEL=mam-homes: the device name is looked up per call (it can change at a reboot)
+    ports:
+      - "${MAM_SANDBOXHOST_ADDR:?set MAM_SANDBOXHOST_ADDR (this host's private address) in .env}:2376:2376"   # never 0.0.0.0
+    networks: [proxy]
+    restart: unless-stopped
+
+  netguard:
+    logging: *logging
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    command: ["node", "server/netguard.js"]
+    user: "0"
+    network_mode: host
+    userns_mode: "host"   # host networking and NET_ADMIN need the host namespace when the daemon remaps (no effect otherwise)
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    environment:
+      MAM_SANDBOX_PREFIX: ${MAM_SANDBOX_PREFIX:-mam}
+      MAM_SANDBOX_NET: ${MAM_SANDBOX_NET:-172.29}
+      MAM_NETGUARD_DNS: ${MAM_NETGUARD_DNS:-}
+      MAM_NETGUARD_APP_HOSTS: ${MAM_NETGUARD_APP_HOSTS:-}   # the app host's private address: it alone reaches ttyd / chatd here
+      MAM_NET_UP_MBIT: ${MAM_NET_UP_MBIT:-20}     # upload cap per sandbox IP toward non-private destinations, Mbit/s (0 = no cap): AWS bills egress
+    volumes:
+      - /run/systemd/resolve:/run/systemd/resolve:ro
+    healthcheck:
+      test: ["CMD", "node", "server/netguard.js", "--health"]
+      interval: 10s
+      start_interval: 250ms
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  bridges:
+    logging: *logging
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    command: ["true"]
+    networks: [sandbox, sandbox_lan]
+    restart: "no"
+
+networks:
+  proxy: {}
+  sandbox:
+    name: ${MAM_SANDBOX_NETWORK:-mam-sandbox}
+    driver_opts:
+      com.docker.network.bridge.name: ${MAM_SANDBOX_PREFIX:-mam}-sbx
+    ipam:
+      config:
+        - subnet: ${MAM_SANDBOX_NET:-172.29}.0.0/20
+          ip_range: ${MAM_SANDBOX_NET:-172.29}.4.0/22
+  sandbox_lan:
+    name: ${MAM_SANDBOX_NETWORK:-mam-sandbox}-lan
+    driver_opts:
+      com.docker.network.bridge.name: ${MAM_SANDBOX_PREFIX:-mam}-sbxlan
+    ipam:
+      config:
+        - subnet: ${MAM_SANDBOX_NET:-172.29}.16.0/20
+          ip_range: ${MAM_SANDBOX_NET:-172.29}.20.0/22

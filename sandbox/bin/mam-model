@@ -1,0 +1,326 @@
+#!/usr/bin/env node
+// mam-model - the sandbox end of "Connect a model" (docs/design/connect-model.md, pieces 4 and 5): the member's own model server (Ollama, or an
+// OpenAI-compatible one: LM Studio, llama.cpp, vLLM) is reached through an ssh port forward over the same relay as Connect a computer
+// (ssh <machine> goes through mam-connect), and OpenCode is configured to talk to the forward. No dependencies.
+//   mam-model up <conn>      make sure the forward to connection <conn> runs (detached ssh -N -L 127.0.0.1:<21000+conn>:<host>:<port> <machine>);
+//                            exit 0 when the model server answers through it. FAST non-zero (reason on stderr) when the machine is offline.
+//   mam-model probe <conn>   up, then print {"runtime":"ollama"|"openai","models":[{"id","ctx"}]} on stdout (whole probe capped at 60 s)
+//   mam-model sync           write the OpenCode config (~/.config/opencode) from ~/.config/mam/models.json (mam-ops connect_sync writes it) and
+//                            stop the forwards of connections that are gone
+//   mam-model install        put OpenCode into ~/.opencode ($MAM_OPENCODE_VERSION or latest) and link ~/.opencode/bin/opencode
+//   mam-model --status       one line per connection: forward up or down (exit 0 = all up, 1 = one is down)
+// Exit codes: 0 ok, 1 refused / offline / nothing answering (reason on stderr), 2 bad usage or not available.
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HOME = process.env.HOME || homedir();
+const CONF = join(HOME, '.config', 'mam', 'models.json');
+const STATE = join(HOME, '.local', 'state', 'mam', 'models');
+const OC_DIR = join(HOME, '.config', 'opencode');
+const OC_ROOT = join(HOME, '.opencode');
+const BASE_PORT = /^[0-9]{4,5}$/.test(process.env.MAM_MODEL_BASE_PORT || '') ? +process.env.MAM_MODEL_BASE_PORT : 21000; // the setting is for tests: two runs on one machine must not share the forward's port
+const DEFAULT_CTX = 32768;
+const PROBE_MS = 60_000;
+const OUT_TOKENS = 8192;
+const ID_RE = /^[A-Za-z0-9._:/-]{1,100}$/;
+const MARK = '<!-- my-ai-mind: generated, replaced on every sync -->';
+const die = (code, msg) => { console.error(`mam-model: ${msg}`); process.exit(code); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha = (t) => createHash('sha256').update(t).digest('hex');
+const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
+
+function conns() {
+  const c = readJson(CONF);
+  return Array.isArray(c?.connections) ? c.connections : [];
+}
+function conn(arg) {
+  const id = Number(arg);
+  if (!Number.isInteger(id) || id < 1 || String(id) !== String(arg)) die(2, 'usage: mam-model up|probe <connection number>');
+  const c = conns().find((x) => x.id === id);
+  if (!c) die(1, `model connection ${id} is not set up in this workspace (refresh it in the app)`);
+  return c;
+}
+const portOf = (c) => BASE_PORT + c.id;
+const specOf = (c) => `127.0.0.1:${portOf(c)}:${c.host}:${c.port}`;
+
+// ---- the forward ----
+const pidFile = (id) => join(STATE, `${id}.json`);
+function alive(rec) {
+  if (!rec || !Number.isInteger(rec.pid) || rec.pid < 2) return false;
+  try { process.kill(rec.pid, 0); } catch { return false; }
+  try { return readFileSync(`/proc/${rec.pid}/cmdline`, 'utf8').includes(rec.spec); } catch { return true; } // no /proc (a Mac): the pid is all there is
+}
+const stopForward = (id) => {
+  const rec = readJson(pidFile(id));
+  if (alive(rec)) { try { process.kill(rec.pid, 'SIGTERM'); } catch { /* gone */ } }
+  rmSync(pidFile(id), { force: true });
+};
+function tcp(port, ms = 1000) {
+  return new Promise((ok) => {
+    const s = connect({ host: '127.0.0.1', port });
+    const end = (v) => { s.destroy(); ok(v); };
+    s.setTimeout(ms, () => end(false));
+    s.once('connect', () => end(true));
+    s.once('error', () => end(false));
+  });
+}
+const lastLine = (f) => { try { return readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).pop() || ''; } catch { return ''; } };
+
+// Is the member's machine reachable right now? (mam-connect --status: exit 1 = no agent connected; 2 = cannot tell here, so carry on)
+function machineUp(machine) {
+  const bin = process.env.MAM_CONNECT_BIN || join(dirname(fileURLToPath(import.meta.url)), 'mam-connect');
+  const r = spawnSync(existsSync(bin) ? bin : 'mam-connect', ['--status', machine], { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.error || r.status === 2 || r.status === 0) return '';
+  return `${machine} is offline: its connection agent is not running or has no network. Start the computer, then try again.`;
+}
+
+function startSsh(c, flags) {
+  const log = join(STATE, `${c.id}.log`);
+  const fd = openSync(log, flags, 0o600);
+  const child = spawn('ssh', ['-N', '-L', specOf(c), '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=20', '-o', 'ServerAliveCountMax=3', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', c.machine],
+    { detached: true, stdio: ['ignore', 'ignore', fd] });
+  closeSync(fd);
+  return { child, log };
+}
+// The keeper: one detached `mam-model keep <conn>` per forward. A tunnel that drops under a running session (an app roll closes every tunnel, a
+// machine sleeps, a network blip) is reopened here; measured 2026-12-09: OpenCode waits out a 15 s gap and goes on once the port answers again,
+// and nothing else reopens it. It ends by itself when the forward is stopped (the state file is gone) or another keeper took over.
+function startKeeper(c) {
+  const k = spawn(process.execPath, [fileURLToPath(import.meta.url), 'keep', String(c.id)], { detached: true, stdio: 'ignore' });
+  k.unref();
+  return k.pid;
+}
+function keeperAlive(rec) {
+  if (!rec || !Number.isInteger(rec.keeper) || rec.keeper < 2) return false;
+  try { process.kill(rec.keeper, 0); } catch { return false; }
+  try { return /mam-model\0keep\0/.test(readFileSync(`/proc/${rec.keeper}/cmdline`, 'utf8')); } catch { return true; }
+}
+async function keep(id) {
+  const base = Number(process.env.MAM_MODEL_KEEP_MS) || 3000;
+  let wait = base;
+  for (;;) {
+    await sleep(wait);
+    const mine = () => { const r = readJson(pidFile(id)); return r && r.keeper === process.pid ? r : null; };
+    const rec = mine(), c = conns().find((x) => x.id === id);
+    if (!rec || !c || rec.spec !== specOf(c)) process.exit(0);
+    if (alive(rec)) { wait = base; continue; }
+    const { child } = startSsh(c, 'a');
+    child.unref();
+    if (!mine()) { try { process.kill(child.pid, 'SIGTERM'); } catch { /* gone */ } process.exit(0); } // stopped while we were starting it
+    if (child.pid) writeFileSync(pidFile(id), JSON.stringify({ ...rec, pid: child.pid }), { mode: 0o600 });
+    wait = Math.min(wait * 2, 60_000); // an offline machine: try less and less often, back to quick once it holds
+  }
+}
+
+async function up(c) {
+  mkdirSync(STATE, { recursive: true, mode: 0o700 });
+  const port = portOf(c);
+  const spec = specOf(c);
+  const rec = readJson(pidFile(c.id));
+  if (alive(rec) && rec.spec === spec && await tcp(port)) {
+    if (!keeperAlive(rec)) writeFileSync(pidFile(c.id), JSON.stringify({ ...rec, keeper: startKeeper(c) }), { mode: 0o600 });
+    return httpReady(c);
+  }
+  if (rec) stopForward(c.id); // dead, another target, or not answering: start over
+  const why = machineUp(c.machine);
+  if (why) die(1, why);
+  const { child, log } = startSsh(c, 'w');
+  let exited = false;
+  child.on('exit', () => { exited = true; });
+  child.on('error', () => { exited = true; });
+  child.unref();
+  if (!child.pid) die(1, 'ssh is not available in this workspace');
+  writeFileSync(pidFile(c.id), JSON.stringify({ pid: child.pid, spec, started: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
+  for (let i = 0; i < 60; i++) {
+    if (await tcp(port, 500)) {
+      writeFileSync(pidFile(c.id), JSON.stringify({ pid: child.pid, spec, started: Math.floor(Date.now() / 1000), keeper: startKeeper(c) }), { mode: 0o600 });
+      return httpReady(c);
+    }
+    if (exited) { rmSync(pidFile(c.id), { force: true }); die(1, `could not reach ${c.machine}: ${lastLine(log) || 'ssh stopped'}`); }
+    await sleep(250);
+  }
+  stopForward(c.id);
+  return die(1, `the connection to ${c.machine} did not come up in 15 s${lastLine(log) ? `: ${lastLine(log)}` : ''}`);
+}
+// The forward accepts connections even when nothing listens at the far end: any HTTP answer proves the model server is there.
+async function httpReady(c) {
+  try { await fetch(`http://127.0.0.1:${portOf(c)}/`, { signal: AbortSignal.timeout(4000) }); } catch {
+    die(1, `${c.machine} is connected, but nothing answers at ${c.host}:${c.port} on it. Is the model server running?`);
+  }
+}
+
+// ---- discovery ----
+async function getJson(c, path, ms) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${portOf(c)}${path}`, { signal: AbortSignal.timeout(ms) });
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+const okId = (id) => typeof id === 'string' && ID_RE.test(id);
+
+async function probe(c) {
+  const t0 = Date.now();
+  const left = () => PROBE_MS - (Date.now() - t0);
+  await up(c);
+  const tags = await getJson(c, '/api/tags', 8000);
+  if (Array.isArray(tags?.models)) {
+    const ids = tags.models.map((m) => m?.name ?? m?.model).filter(okId).slice(0, 50);
+    const ctx = new Map();
+    const resident = async () => { // what Ollama is serving right now: [{name, context_length}]
+      const ps = await getJson(c, '/api/ps', 5000);
+      for (const m of Array.isArray(ps?.models) ? ps.models : []) {
+        const n = Number(m?.context_length);
+        if (okId(m?.name ?? m?.model) && Number.isInteger(n) && n >= 1024) ctx.set(m.name ?? m.model, n);
+      }
+    };
+    await resident(); // a model that is loaded already costs nothing to read
+    for (const id of ids) {
+      if (ctx.has(id) || left() < 8000) continue;
+      const t1 = Date.now();
+      try { // a minimal load with the server's own defaults: what it then serves is the context the member's setup gives this model
+        await fetch(`http://127.0.0.1:${portOf(c)}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: id, prompt: '', stream: false }), signal: AbortSignal.timeout(Math.min(left() - 2000, 45_000)) });
+      } catch { /* not measured: the default below */ }
+      await resident();
+      if (Date.now() - t1 > 10_000) break; // a slow load: the rest are not worth waiting for
+    }
+    return { runtime: 'ollama', models: ids.map((id) => ({ id, ctx: ctx.get(id) || DEFAULT_CTX })) };
+  }
+  const v1 = await getJson(c, '/v1/models', 8000);
+  if (Array.isArray(v1?.data)) return { runtime: 'openai', models: v1.data.map((m) => m?.id).filter(okId).slice(0, 50).map((id) => ({ id, ctx: DEFAULT_CTX })) };
+  return die(1, `${c.host}:${c.port} on ${c.machine} is not a model server I know (no Ollama /api/tags, no OpenAI-style /v1/models)`);
+}
+
+// ---- the OpenCode config ----
+const GUIDE = `${MARK}
+# Rules for open-model sessions (OpenCode, started from the member's workspace)
+
+- You are an open model that the member runs on their own computer, reached through their hosted workspace and driven by the OpenCode harness. If asked what you are, say that.
+- Call a tool FIRST, with no sentence before it; explain after the result comes back. (Text before a tool call breaks the tool-call parser and the call is lost.)
+- You work inside this workspace only. There is no web search or page fetching: the project's files are what you have.
+- A project's \`AGENTS.md\` (when it has one) is your project instruction file. \`CLAUDE.md\`, \`.claude/\`, \`ToDo.md\` and \`ToDo.txt\` belong to another agent and the member's journal workflow: do not read or edit them unless the member asks.
+- Small context window: read narrowly (grep, then specific lines), never whole large files or directory dumps.
+- Language servers, when present, report diagnostics after your edits; fix what they flag before moving on.
+- Git: commit only the files you changed, with a short message. Never push, rebase or force. The member pushes.
+- Never touch secrets: tokens, keys, \`~/.ssh\`, \`~/.config\`, \`~/.claude\`.
+- Prefer plain, dependency-free code in the style already present. Say when unsure.
+`;
+
+function configFor(list) {
+  const provider = {};
+  let first = '';
+  for (const c of list) {
+    const models = {};
+    for (const m of c.models || []) {
+      if (!okId(m?.id)) continue;
+      models[m.id] = { name: m.id, limit: { context: Number.isInteger(m.ctx) && m.ctx >= 1024 ? m.ctx : DEFAULT_CTX, output: OUT_TOKENS } };
+      if (!first) first = `m${c.id}/${m.id}`;
+    }
+    if (!Object.keys(models).length) continue;
+    provider[`m${c.id}`] = { npm: '@ai-sdk/openai-compatible', name: String(c.name || `model ${c.id}`), options: { baseURL: `http://127.0.0.1:${portOf(c)}/v1` }, models };
+  }
+  if (!first) return null;
+  return { $schema: 'https://opencode.ai/config.json', autoupdate: false, model: first, small_model: first, provider, tools: { skill: false, webfetch: false, websearch: false } };
+}
+
+// A file we wrote is replaced only while it is still byte for byte what we wrote (its hash is kept in a sidecar): a config the member
+// wrote or edited is never touched. Then ours goes beside it as opencode.mam.json (launches point OpenCode at it with OPENCODE_CONFIG).
+function writeOurs(file, text) {
+  const side = join(OC_DIR, `.${file.split('/').pop()}.sha256`);
+  let cur = null;
+  try { cur = readFileSync(file, 'utf8'); } catch { /* absent */ }
+  const ours = cur === null || (existsSync(side) && readFileSync(side, 'utf8').trim() === sha(cur));
+  if (ours) {
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, text); renameSync(tmp, file);
+    writeFileSync(side, sha(text) + '\n');
+    return file;
+  }
+  return null;
+}
+function dropOurs(file) {
+  const side = join(OC_DIR, `.${file.split('/').pop()}.sha256`);
+  try {
+    if (existsSync(side) && readFileSync(side, 'utf8').trim() === sha(readFileSync(file, 'utf8'))) rmSync(file, { force: true });
+  } catch { /* absent */ }
+  rmSync(side, { force: true });
+}
+
+function sync() {
+  const list = conns();
+  mkdirSync(STATE, { recursive: true, mode: 0o700 });
+  const keep = new Set(list.map((c) => c.id));
+  for (const f of readdirSync(STATE)) { // forwards of connections that are gone, or that point somewhere else now
+    const m = /^(\d+)\.json$/.exec(f);
+    if (!m) continue;
+    const c = list.find((x) => x.id === Number(m[1]));
+    if (!keep.has(Number(m[1])) || readJson(join(STATE, f))?.spec !== specOf(c)) stopForward(Number(m[1]));
+  }
+  const cfg = configFor(list);
+  const main = join(OC_DIR, 'opencode.json');
+  const beside = join(OC_DIR, 'opencode.mam.json');
+  if (!cfg) { // nothing to offer: take our files away, never anyone else's
+    if (existsSync(OC_DIR)) { dropOurs(main); dropOurs(beside); dropOurs(join(OC_DIR, 'AGENTS.md')); }
+    return;
+  }
+  mkdirSync(OC_DIR, { recursive: true });
+  const text = `${JSON.stringify(cfg, null, 2)}\n`;
+  if (writeOurs(main, text)) rmSync(beside, { force: true });
+  else {
+    writeOurs(beside, text); // beside.sha256 says whether it is ours; a stale one is replaced
+    console.error(`mam-model: ${main} was written by hand and is left alone. The connected models are in ${beside} (OpenCode sessions started from the app read it through OPENCODE_CONFIG).`);
+  }
+  if (!writeOurs(join(OC_DIR, 'AGENTS.md'), GUIDE)) console.error(`mam-model: ${join(OC_DIR, 'AGENTS.md')} was written by hand and is left alone.`);
+}
+
+// ---- OpenCode itself ----
+function install() {
+  mkdirSync(STATE, { recursive: true, mode: 0o700 });
+  const bin = join(OC_ROOT, 'bin', 'opencode');
+  if (existsSync(bin)) return;
+  const lock = join(STATE, 'install.json');
+  const rec = readJson(lock);
+  if (rec?.pid) { try { process.kill(rec.pid, 0); return; } catch { /* the earlier install is over */ } }
+  writeFileSync(lock, JSON.stringify({ pid: process.pid }));
+  const ver = String(process.env.MAM_OPENCODE_VERSION || 'latest');
+  if (!/^[A-Za-z0-9._-]{1,40}$/.test(ver)) { rmSync(lock, { force: true }); die(2, 'MAM_OPENCODE_VERSION is not a version'); }
+  mkdirSync(OC_ROOT, { recursive: true });
+  const logFd = openSync(join(STATE, 'install.log'), 'w', 0o600);
+  const r = spawnSync('npm', ['install', '--prefix', OC_ROOT, '--no-audit', '--no-fund', `opencode-ai@${ver}`], { stdio: ['ignore', logFd, logFd], timeout: 600_000 });
+  closeSync(logFd);
+  rmSync(lock, { force: true });
+  if (r.status !== 0) die(1, `npm install of opencode-ai failed (${r.error?.message || `exit ${r.status}`}); see ${join(STATE, 'install.log')}`);
+  mkdirSync(join(OC_ROOT, 'bin'), { recursive: true });
+  const target = join('..', 'node_modules', '.bin', 'opencode');
+  try { if (readlinkSync(bin) !== target) rmSync(bin); } catch { /* none yet */ }
+  if (!existsSync(bin)) symlinkSync(target, bin);
+}
+
+async function status() {
+  const list = conns();
+  let down = 0;
+  for (const c of list) {
+    const rec = readJson(pidFile(c.id));
+    const ok = alive(rec) && rec.spec === specOf(c) && await tcp(portOf(c), 500);
+    if (!ok) down++;
+    console.log(`${c.id} ${c.name} ${c.host}:${c.port} via ${c.machine}: ${ok ? 'up' : 'down'}`);
+  }
+  if (!list.length) console.log('no model connections');
+  process.exit(down ? 1 : 0);
+}
+
+const [cmd, arg, ...extra] = process.argv.slice(2);
+const usage = () => die(2, 'usage: mam-model up <conn> | probe <conn> | sync | install | --status');
+if (extra.length) usage();
+if (cmd === '--status' && !arg) await status();
+else if (cmd === 'sync' && !arg) sync();
+else if (cmd === 'install' && !arg) install();
+else if (cmd === 'up' && arg) await up(conn(arg));
+else if (cmd === 'keep' && /^[1-9]\d*$/.test(arg || '')) await keep(Number(arg)); // internal: started by up
+else if (cmd === 'probe' && arg) console.log(JSON.stringify(await probe(conn(arg))));
+else usage();
+process.exit(0); // a detached forward is not ours to wait for; neither are idle keep-alive sockets

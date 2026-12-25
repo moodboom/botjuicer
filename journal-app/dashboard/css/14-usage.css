@@ -1,0 +1,40 @@
+/* ---- Claude usage: the bars in the left bar, the meter in the top bar ---- */
+.bp-mt .bp-usage-mini-fill { border-radius: 3px; }
+.bp-mt .bp-usage-mini-pace { border-radius: 0 3px 3px 0; transition: width .5s ease, left .5s ease, background .3s ease; }
+.bp-usage-bar { position: relative; height: 24px; border-radius: 7px; overflow: hidden; background: var(--usage-track); box-shadow: inset 0 0 0 1px rgba(0,0,0,.12); }
+.bp-usage-seg { position: absolute; top: 0; height: 100%; transition: width .5s ease, left .5s ease, background .3s ease; }
+.bp-usage-gray { left: 0; width: 0; background: var(--usage-gray); }
+.bp-usage-color { left: 0; width: 0; background: var(--usage-green); }
+/* start / center / end labels — dark ink on the light bar for guaranteed contrast */
+.bp-usage-bar > span { position: absolute; top: 0; height: 100%; display: flex; align-items: center; font: 600 10px/1 system-ui, sans-serif; color: var(--usage-ink); pointer-events: none; white-space: nowrap; }
+.bp-usage-start { left: 6px; }
+.bp-usage-end-r { right: 6px; }
+.bp-usage-mid { left: 50%; transform: translateX(-50%); }
+.bp-usage-fixed { position: fixed; left: 6px; bottom: 28px; width: 260px; margin: 0; z-index: 9998; }
+/* per-model throttle bars — a full pace bar (same as the pool bars) for each model
+   throttled below the shared pool; container self-hides when no model is throttled */
+.bp-usage-mbars { display: flex; flex-direction: column; gap: 6px; }
+.bp-usage-mbars:empty { display: none; }
+.bp-usage-mbar { display: flex; flex-direction: column; gap: 2px; }
+.bp-usage-mcap { display: flex; justify-content: space-between; font: 600 10px/1 system-ui, sans-serif; color: var(--ink-dim); padding: 0 3px; letter-spacing: .2px; }
+.bp-usage-mpct { color: #fb923c; }
+.bp-usage-tiers { display: flex; gap: 6px; }
+.bp-usage-tier.ok { background: rgba(52,211,153,.16); color: #34d399; box-shadow: inset 0 0 0 1px rgba(52,211,153,.35); }
+.bp-usage-tier.max { background: rgba(248,113,113,.15); color: #f87171; box-shadow: inset 0 0 0 1px rgba(248,113,113,.35); }
+/* 'unavailable' — 429 with NO unified headers: an access gate (token can't reach the
+   model / plan not propagated), distinct from a real quota 'maxed' (red) */
+.bp-usage-tier.na { background: rgba(251,191,36,.16); color: #fbbf24; box-shadow: inset 0 0 0 1px rgba(251,191,36,.35); }
+/* 'warn' — model works but its own headers flag a nearing model-specific cap
+   (allowed_warning / surpassed-threshold, e.g. fable's 7d_oi weekly cap) */
+.bp-usage-tier.warn { background: rgba(251,146,60,.16); color: #fb923c; box-shadow: inset 0 0 0 1px rgba(251,146,60,.35); }
+.bp-usage-tier.err { background: rgba(255,255,255,.06); color: #6b7280; }
+.bp-usage-mini-bar { position: relative; width: 44px; height: 6px; border-radius: 4px; overflow: hidden; background: rgba(255,255,255,.12); }
+.bp-usage-mini-fill { position: absolute; left: 0; top: 0; height: 100%; width: 0; transition: width .5s ease, background .3s ease; }
+.bp-usage-mini-pct { font: 600 11px/1 system-ui, sans-serif; color: var(--ink-dim); min-width: 24px; text-align: right; }
+/* blocked model tiers (⛔SOF) — per-model gating is independent of the unified bars,
+   so a blocked Fable/Opus is flagged red even while the bar reads near-empty */
+.bp-usage-mini-max { font: 700 10px/1 system-ui, sans-serif; color: #f87171; letter-spacing: .5px; }
+.bp-usage-mini-max:empty { display: none; }
+/* warned model tiers (⚠F76%) — nearing a model-specific cap; amber, same idea */
+.bp-usage-mini-warn { font: 700 10px/1 system-ui, sans-serif; color: #fbbf24; letter-spacing: .5px; }
+.bp-usage-mini-warn:empty { display: none; }

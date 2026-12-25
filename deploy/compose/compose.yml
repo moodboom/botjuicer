@@ -1,0 +1,274 @@
+# botjuicer all-in-one stack (docs/design/portable-runtime.md P7). Image-based: no `build:` - images come from deploy/build.sh
+# (any registry). Same services as dev/compose.yml (staging, builds from source) plus the production edge + backup:
+#
+#   app          the Node control plane (SQLite on the app_data volume); secrets in ./app.env (dev/app.env.example)
+#   mailgw       the mail gateway for member sandboxes (same image, server/mailgw.js): on both sandbox networks, holds the only mail credential
+#   dockerproxy  the ONLY holder of the Docker socket (same image, server/dockerproxy.js), on the internal `dockerapi` network
+#   edge         one of two profiles: `nginx` (Cloudflare Origin CA cert on 443) or `caddy` (automatic TLS for MAM_DOMAIN)
+#   whisper      optional profile `whisper`: voice transcription on this host (whisper.cpp server, CPU); set MAM_WHISPER_URL=http://whisper:8080
+#                in .env with it. A single-host stack can run it; a deploy with the Amazon Transcribe module needs neither the profile nor the URL.
+#   litestream   optional profile: `restore` (empty volume -> DB back from MAM_LITESTREAM_URL) + `litestream` (replicate)
+#
+# Select profiles with COMPOSE_PROFILES in .env (e.g. nginx,litestream). Restore ordering: when the litestream profile is on,
+# app waits for `restore` to complete (depends_on required:false - with the profile off the dependency is simply absent and
+# app starts alone). Needs Docker Compose >= 2.20.
+x-logging: &logging { driver: json-file, options: { max-size: "10m", max-file: "5" } }   # every service: at most 50 MB of container log; taken when a container is next recreated
+services:
+  restore:   # one-shot: an empty volume gets its DB back from the replica; no-op when the DB exists or no replica does
+    logging: *logging
+    profiles: [litestream]
+    image: litestream/litestream:0.3.13
+    network_mode: host   # the machine's own network: on AWS the bucket credentials are the instance role, which only the machine itself may fetch (metadata hop limit 1, deploy/aws/app.tf); it listens on nothing
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - litestream restore -config /etc/litestream.yml -if-db-not-exists -if-replica-exists /data/mam.sqlite && chown -R 1000:1000 /data
+    environment:
+      MAM_LITESTREAM_URL: ${MAM_LITESTREAM_URL:-}
+    env_file:
+      - path: litestream.env
+        required: false
+    volumes:
+      - app_data:/data
+      - replica:/replica
+      - ./litestream.yml:/etc/litestream.yml:ro
+
+  app:
+    logging: *logging
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    env_file:
+      - path: ${MAM_SITE_PINS:-site-pins.env}   # the site's pinned settings (KEY=value; values that must not move when a default of the code changes); optional, app.env below wins
+        required: false
+      - path: app.env   # real values; MAM_BASE_URL (the public https origin) lives here
+    environment: &sandbox_env
+      MAM_TRUST_PROXY: "1"        # one hop: the edge (nginx after realip / caddy)
+      MAM_SANDBOX_NET: ${MAM_SANDBOX_NET:-172.29}   # the app never believes X-Forwarded-For from a workspace address on these bridges (config.js proxyTrust)
+      MAM_RUNTIME: ${MAM_RUNTIME:-docker}
+      MAM_SANDBOX_IMAGE: ${MAM_SANDBOX_IMAGE:-mam-sandbox:latest}
+      MAM_SANDBOX_PREFIX: ${MAM_SANDBOX_PREFIX:-mam}
+      MAM_CLAUDE_STORE: /claude-store   # the shared Claude Code store (claudeStore.js); sandboxes mount it read-only
+      MAM_SANDBOX_NETWORK: ${MAM_SANDBOX_NETWORK:-mam-sandbox}
+      MAM_SANDBOX_HOMES: ${MAM_SANDBOX_HOMES:-}                # XFS prjquota homes (host path); empty = named volumes
+      MAM_SANDBOX_HOMES_DEVICE: ${MAM_SANDBOX_HOMES_DEVICE:-}
+      MAM_QUOTA_PROJECT_BASE: ${MAM_QUOTA_PROJECT_BASE:-100000}
+      MAM_SANDBOX_RUNTIME: ${MAM_SANDBOX_RUNTIME:-}
+      MAM_SANDBOX_ID_SHIFT: ${MAM_SANDBOX_ID_SHIFT:-}
+      MAM_SANDBOX_RESOLV: ${MAM_SANDBOX_RESOLV:-}
+      MAM_SANDBOX_SHARES: ${MAM_SANDBOX_SHARES:-}
+      MAM_DOCKER_HOST: http://dockerproxy:2375
+      MAM_WHISPER_URL: ${MAM_WHISPER_URL:-}            # voice backend (lib/transcribe.js): the whisper profile's server; empty = none here
+      MAM_EXT_DIR: ${MAM_EXT_DIR_HOST:+/ext}           # site extension: set only when a host dir is mounted
+      MAM_EXT_SSH_DIR: ${MAM_EXT_SSH_DIR:+/ext-ssh}
+      MAM_MODULE_DIRS: ${MAM_MODULE_DIRS:-}            # the site's private modules to load (docs/modules.md): colon-separated CONTAINER paths /app/site/ext/<name>. Set it in .env next to MAM_SITE_EXT_HOST, NOT in app.env (this entry wins over app.env)
+      MAM_LEGAL_DIR: ${MAM_LEGAL_DIR_HOST:+/legal}       # the site's own /terms/ and /privacy/ text: set only when a host dir is mounted
+      MAM_DASHBOARD_DIR: ${MAM_SPA_DIR_HOST:+/spa}      # live-edit SPA: set only when a host checkout's journal-app/dashboard is mounted
+    depends_on:
+      dockerproxy:
+        condition: service_started
+        required: false              # absent on an app host whose sandboxes run elsewhere (remote-sandboxes.yml)
+      netguard:
+        condition: service_healthy   # no sandbox starts before the egress guard is in place
+        required: false
+      restore:
+        condition: service_completed_successfully
+        required: false           # only when the litestream profile is on
+    volumes:
+      - app_data:/data
+      - ${MAM_MAIL_RELAY_SSH_DIR:-relay_ssh_none}:/relay-ssh:ro   # MAM_ACCOUNT_MAIL=ssh-relay only (account mail through an ssh mail relay of the operator, supplied by a site module; lib/mail.js): same host key dir as mailgw; unset = an empty named volume
+      - ${MAM_EXT_DIR_HOST:-ext_none}:/ext:ro   # site extension (per-host bolt-on, docs/design/site-ext.md): a directory of the operator's host (server.js + dashboard/); unset = an empty named volume
+      - ${MAM_EXT_SSH_DIR:-ext_ssh_none}:/ext-ssh:ro   # the extension's ssh key dir (id_ed25519 0600 + known_hosts), made by the operator on the host
+      - ${MAM_SITE_EXT_HOST:-site_ext_none}:/app/site/ext:ro   # the site's private modules (a checkout's site/ext), at the place they have in a checkout so their relative imports of server/ resolve; unset = an empty named volume
+      - ${MAM_LEGAL_DIR_HOST:-legal_none}:/legal:ro   # terms.md + privacy.md of this site (server/pages/legal.js); unset = an empty named volume, the two pages answer 404
+      - claude_store:/claude-store
+      - ${MAM_SPA_DIR_HOST:-spa_none}:/spa:ro   # the SPA files served from a host checkout (journal-app/dashboard) — an edit + reload, no build; unset = an empty named volume
+    networks:
+      default: {}
+      sandbox: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.0.2" }
+      sandbox_lan: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.16.2" }
+      dockerapi: {}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/healthz"]
+      interval: 10s            # was 30 s: a dead app showed "healthy" for up to 90 s more (nothing waits on this: roll.sh polls /healthz itself)
+      start_interval: 1s       # "healthy" within a second or two of a roll instead of after the first 30 s tick
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  dockerproxy:   # root-equivalent: the policy reads the same MAM_SANDBOX_* as the app
+    logging: *logging
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    command: ["node", "server/dockerproxy.js"]
+    environment:
+      <<: *sandbox_env
+      MAM_DOCKER_HOST: unix:///var/run/docker.sock
+    group_add:
+      - "${MAM_DOCKER_GID:-998}"   # the host's docker group id (`getent group docker | cut -d: -f3`)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [dockerapi]
+    restart: unless-stopped
+
+  mailgw:   # the mail gateway (server/mailgw.js, docs/design/tooling.md T3): members' sandboxes POST mail here with a per-member HMAC credential;
+    logging: *logging
+            # it holds the only mail credential (SES / SMTP / the ssh relay key), enforces the caps and audits (tool_events). Same DB volume as the app.
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    command: ["node", "server/mailgw.js"]   # MAM_MAIL_* (backend, relay, caps) come from the env file: see dev/app.env.example
+    env_file:
+      - path: ${MAM_SITE_PINS:-site-pins.env}   # as in app
+        required: false
+      - path: app.env
+    environment:
+      MAM_MODULE_DIRS: ${MAM_MODULE_DIRS:-}   # as in app: a mail backend may be one of the site's private modules
+    volumes:
+      - app_data:/data
+      - ${MAM_MAIL_RELAY_SSH_DIR:-relay_ssh_none}:/relay-ssh:ro   # ssh-relay only: a HOST dir holding id_ed25519 (0600) + known_hosts, made by the operator; unset = an empty named volume
+      - ${MAM_SITE_EXT_HOST:-site_ext_none}:/app/site/ext:ro   # the site's private modules, as in app
+    networks:                       # BOTH sandbox bridges so every sandbox reaches it by name; .4 is a netguard infra address (exempt from the SMTP drop); no published port
+      default: {}
+      sandbox: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.0.4" }
+      sandbox_lan: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.16.4" }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7690/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  netguard:   # the sandbox egress guard (server/netguard.js): host iptables for this stack's two sandbox bridges, kept on exit
+    logging: *logging
+    image: ${MAM_APP_IMAGE:?set MAM_APP_IMAGE in .env}
+    command: ["node", "server/netguard.js"]
+    user: "0"
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    environment:
+      MAM_SANDBOX_PREFIX: ${MAM_SANDBOX_PREFIX:-mam}
+      MAM_SANDBOX_NET: ${MAM_SANDBOX_NET:-172.29}
+      MAM_NETGUARD_DNS: ${MAM_NETGUARD_DNS:-}     # extra resolver IPs (besides the host's resolv.conf) the sandboxes may query on port 53
+      MAM_NET_UP_MBIT: ${MAM_NET_UP_MBIT:-20}     # upload cap per sandbox IP toward non-private destinations, Mbit/s (0 = no cap): AWS bills egress
+    volumes:
+      - /run/systemd/resolve:/run/systemd/resolve:ro   # the real upstream resolver when /etc/resolv.conf is the 127.0.0.53 stub
+    healthcheck:
+      test: ["CMD", "node", "server/netguard.js", "--health"]
+      interval: 10s
+      start_interval: 250ms   # probe 4x a second during start_period: the app waits for this on every roll (1s cost ~1 s of outage)
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  whisper:   # voice transcription (server/lib/transcribe.js POSTs the WAV to /inference). On the default network only: no sandbox reaches it.
+    logging: *logging
+    profiles: [whisper]
+    image: ${MAM_WHISPER_IMAGE:-ghcr.io/ggml-org/whisper.cpp@sha256:5a7c4d82e5101a4fbbb047139c11638854a6452d1f4363fe3dff64bb758add32}
+    entrypoint: ["bash", "/whisper-start.sh"]
+    environment:
+      MAM_WHISPER_MODEL: ${MAM_WHISPER_MODEL:-base}   # multilingual (attached media in any language; the mic sends English); fetched once into the volume (142 MB, ~400 MB resident)
+      MAM_WHISPER_THREADS: ${MAM_WHISPER_THREADS:-3}
+    volumes:
+      - whisper_models:/models
+      - ./whisper-start.sh:/whisper-start.sh:ro
+    mem_limit: 1g
+    restart: unless-stopped
+
+  litestream:
+    logging: *logging
+    profiles: [litestream]
+    image: litestream/litestream:0.3.13
+    network_mode: host   # as `restore` above: the only container that uses the instance role
+    command: replicate -config /etc/litestream.yml
+    environment:
+      MAM_LITESTREAM_URL: ${MAM_LITESTREAM_URL:-}
+    env_file:
+      - path: litestream.env
+        required: false
+    depends_on:
+      restore:
+        condition: service_completed_successfully
+    volumes:
+      - app_data:/data
+      - replica:/replica
+      - ./litestream.yml:/etc/litestream.yml:ro
+    restart: unless-stopped
+
+  nginx:
+    logging: *logging
+    profiles: [nginx]
+    image: nginx:1.27-alpine
+    # no depends_on app: the edge must stay up while the app is replaced, exactly like caddy below; nginx.conf resolves
+    # app:3000 per request and answers 503 maintenance meanwhile. With the dependency, every roll would take the site down.
+    ports:
+      - "${MAM_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro      # origin.pem + origin.key (Cloudflare Origin CA)
+      - ./edge:/srv/edge:ro              # maintenance.html, served while the app is down
+    networks:                          # sandbox + sandbox_lan: reaches each member's ttyd on either
+      default: {}
+      sandbox: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.0.3" }
+      sandbox_lan: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.16.3" }
+    restart: unless-stopped
+
+  caddy:
+    logging: *logging
+    profiles: [caddy]
+    image: caddy:2.8.4-alpine
+    # no depends_on app: the edge must stay up while the app is replaced (it serves the maintenance page meanwhile); app:3000 is
+    # resolved per request, so it finds the new container by itself
+    environment:
+      MAM_SITE_ADDRESS: ${MAM_SITE_ADDRESS:-${MAM_DOMAIN:-localhost}}
+    ports:
+      - "${MAM_HTTP_PORT:-80}:80"
+      - "${MAM_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./edge:/srv/edge:ro              # maintenance.html, served while the app is down (a DIRECTORY mount: an edit needs no restart)
+      - caddy_data:/data                 # certificates (keep: Let's Encrypt rate limits)
+      - caddy_config:/config
+    networks:
+      default: {}
+      sandbox: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.0.3" }
+      sandbox_lan: { ipv4_address: "${MAM_SANDBOX_NET:-172.29}.16.3" }
+    restart: unless-stopped
+
+networks:
+  default: {}
+  # Two sandbox bridges per stack with FIXED interface names and subnets (host firewall rules name them, netguard above):
+  # `sandbox` = restricted (internet only), `sandbox_lan` = for members with the lan_access permission (the LAN too, never 169.254/16).
+  # MAM_SANDBOX_NET = the first two octets of this stack's address slice (default 172.29; a second stack on the host needs its own).
+  # App + edge + mailgw are pinned at .2/.3/.4 on both (netguard exempts them); sandboxes are allocated from the ip_range above that.
+  sandbox:
+    name: ${MAM_SANDBOX_NETWORK:-mam-sandbox}
+    driver_opts:
+      com.docker.network.bridge.name: ${MAM_SANDBOX_PREFIX:-mam}-sbx
+    ipam:
+      config:
+        - subnet: ${MAM_SANDBOX_NET:-172.29}.0.0/20
+          ip_range: ${MAM_SANDBOX_NET:-172.29}.4.0/22
+  sandbox_lan:
+    name: ${MAM_SANDBOX_NETWORK:-mam-sandbox}-lan
+    driver_opts:
+      com.docker.network.bridge.name: ${MAM_SANDBOX_PREFIX:-mam}-sbxlan
+    ipam:
+      config:
+        - subnet: ${MAM_SANDBOX_NET:-172.29}.16.0/20
+          ip_range: ${MAM_SANDBOX_NET:-172.29}.20.0/22
+  dockerapi:
+    internal: true   # app <-> dockerproxy only; no egress, nothing published
+
+volumes:
+  app_data:
+  whisper_models:    # the whisper profile's model file(s)
+  claude_store:
+    name: ${MAM_SANDBOX_PREFIX:-mam}-claude   # the Claude Code store: versions/<semver>/ + current (app rw, sandboxes ro)
+  replica:           # target for a file:///replica/... MAM_LITESTREAM_URL
+  caddy_data:
+  caddy_config:
+  relay_ssh_none:    # the empty stand-in for /relay-ssh when no MAM_MAIL_RELAY_SSH_DIR is set (so no host path is ever created)
+  ext_none:          # the empty stand-in for /ext when no MAM_EXT_DIR_HOST is set
+  site_ext_none:     # the empty stand-in for /app/site/ext when no MAM_SITE_EXT_HOST is set (app and mailgw)
+  legal_none:        # the empty stand-in for /legal when no MAM_LEGAL_DIR_HOST is set
+  ext_ssh_none:      # the empty stand-in for /ext-ssh when no MAM_EXT_SSH_DIR is set
+  spa_none:          # the empty stand-in for /spa when no MAM_SPA_DIR_HOST is set

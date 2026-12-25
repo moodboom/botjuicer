@@ -1,0 +1,28 @@
+# deploy/local/https.yml - layered over dev/compose.yml by deploy/local/up.sh when MAM_LOCAL_NAME is set: https for the other devices
+# of a home or office network, without a public DNS name. A caddy container ends TLS with a certificate from ITS OWN certificate
+# authority (`tls internal`: nothing is asked of Let's Encrypt, no port 80 is needed) and passes everything to the nginx edge of the
+# stack, which goes on doing the routing (the app, the terminals). Each device has to trust the authority's root certificate once:
+#   docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt
+# Paths here are relative to dev/ (the project directory of the stack).
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [nginx]
+    ports:
+      - "${MAM_HTTPS_PORT:-443}:443"
+    environment:
+      MAM_LOCAL_NAME: ${MAM_LOCAL_NAME:?set MAM_LOCAL_NAME (deploy/local/up.sh does)}
+    volumes:
+      - ../deploy/local/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data          # the certificate authority and the certificates: keep this volume, or every device must trust a new root
+      - caddy_config:/config
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
+  app:
+    environment:
+      MAM_TRUST_PROXY: "2"        # two hops now: caddy, then nginx (the visitor's address is the one caddy saw)
+      MAM_EDGE_BIND: "0.0.0.0"    # caddy's port is open to the network: a request through the edge is NOT "from this machine" (no confirm link on a page)
+
+volumes:
+  caddy_data:
+  caddy_config:

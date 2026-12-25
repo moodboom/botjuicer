@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# mam-tools - what managed tools this sandbox has (docs/design/tooling.md T4).
+#   mam-tools                   list the enabled tools (from the env the admin's grants produced) + each pack's state: ok / installing / failed (+ log path)
+#   mam-tools install <pack>    (re)run one pack installer in the foreground (output on screen and in its log); exit 1 = it failed, 2 = not enabled / unknown
+# Packs are user-level installs into your home (~/.local/bin, ~/.local/venv) run by sandbox-entry in the background at every start; the state files
+# live in ~/.config/mam/tools/<pack>.{ok,log,warn,run}. Enabled = listed in $MAM_TOOL_PACKS, or a pack every member gets (`# ALWAYS: 1` in its
+# installer); other tool kinds are shown from their env markers.
+set -uo pipefail
+D="$HOME/.config/mam/tools"; T="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)/tools"   # the bundle this copy lives in (mam-shim)
+packs=",${MAM_TOOL_PACKS:-},"
+for f in "$T"/*/install.sh; do [ -f "$f" ] && grep -q '^# ALWAYS: 1' "$f" && packs="$packs$(basename "$(dirname "$f")"),"; done   # packs every member gets (frontend)
+stamp() { sed -n 's/^# VERSION: //p' "$T/$1/install.sh" 2>/dev/null | head -1; }
+state() { # <pack> -> ok | installing | failed | pending
+	local p="$1"
+	if [ -f "$D/$p.ok" ] && [ "$(cat "$D/$p.ok")" = "$(stamp "$p")" ]; then echo ok
+	elif [ -f "$D/$p.run" ] && kill -0 "$(cat "$D/$p.run" 2>/dev/null)" 2>/dev/null; then echo installing
+	elif [ -f "$D/$p.warn" ]; then echo failed
+	else echo pending; fi
+}
+case "${1:-}" in
+	'')
+		[ "${MAM_TOOL_BROWSER:-}" = 1 ] && echo "browser   enabled   (mam-browser --path)"
+		[ -n "${MAM_MAIL_URL:-}" ] && echo "mail      enabled   (mam-mail --status)"
+		for p in $(ls "$T" 2>/dev/null); do
+			od=; grep -q '^# ONDEMAND: 1' "$T/$p/install.sh" 2>/dev/null && [ "$(state "$p")" != pending ] && od=1   # on-demand packs (firecrawl) show once they were installed
+			case "$packs" in *",$p,"*) od=1 ;; esac
+			[ -n "$od" ] || continue
+			s="$(state "$p")"; printf '%-9s %-9s' "$p" "$s"
+			case "$s" in failed) printf '   %s  (log %s/%s.log; retry: mam-tools install %s)' "$(cat "$D/$p.warn")" "$D" "$p" "$p" ;; installing) printf '   (log %s/%s.log)' "$D" "$p" ;; esac; echo
+		done
+		[ "${MAM_TOOL_BROWSER:-}" = 1 ] || [ -n "${MAM_MAIL_URL:-}" ] || [ "$packs" != ",," ] || echo "no managed tools are enabled for you (the admin grants tool_<name> permissions)" ;;
+	install)
+		p="${2:-}"; [ -n "$p" ] && [ -f "$T/$p/install.sh" ] || { echo "mam-tools: unknown pack '${p}' (known: $(ls "$T" 2>/dev/null | tr '\n' ' '))" >&2; exit 2; }
+		case "$packs" in *",$p,"*) ;; *) grep -q '^# ONDEMAND: 1' "$T/$p/install.sh" || { echo "mam-tools: pack $p is not enabled for you (ask your admin for tool_$p, then restart the sandbox)" >&2; exit 2; } ;; esac
+		mkdir -p "$D"; echo $$ > "$D/$p.run"; rm -f "$D/$p.warn"
+		if timeout 600s bash "$T/$p/install.sh" 2>&1 | tee "$D/$p.log"; [ "${PIPESTATUS[0]}" = 0 ]; then stamp "$p" > "$D/$p.ok"; rm -f "$D/$p.run"; echo "mam-tools: $p ok"
+		else echo "install failed (see $D/$p.log)" > "$D/$p.warn"; rm -f "$D/$p.run"; echo "mam-tools: $p failed" >&2; exit 1; fi ;;
+	*) sed -n 2,4p "$0" | sed 's/^# \{0,1\}//' >&2; exit 64 ;;
+esac

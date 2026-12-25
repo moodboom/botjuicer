@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+# mam-lookup - free research sources with no key and no setup, for Claude Code sessions, plain scripts and scheduled commands
+# (docs/design/tooling.md, "Free research sources (mam-lookup)"). Python stdlib only.
+#   mam-lookup <source> [flags] <query>      sources: wiki papers arxiv pubmed news hn stack github books place archive feed sitemap
+#   mam-lookup sources                       one line per source
+# Common flags: -n N (results, default 8, max 25), --since/--until YYYY-MM-DD, --lang xx, --json, --no-cache.
+# Every request: 10 s timeout, User-Agent exactly "mam-lookup/1.0" (no member or host detail anywhere), http/https only, response cap 5 MB,
+# The one exception is `place`: OpenStreetMap's Nominatim asks (https://operations.osmfoundation.org/policies/nominatim/) that the
+# application names itself and that whoever runs it has decided to use the service, at most one request a second for the whole
+# install, results cached. So `place` works only where the operator set MAM_LOOKUP_CONTACT (an address or a page of the install;
+# from the environment or the product's settings.env), and sends it in the User-Agent of that source alone.
+# a 1 hour cache in ~/.cache/mam/lookup (files 0600, pruned over 500). feed/sitemap/archive refuse loopback, private and link-local hosts.
+# $MAM_LOOKUP_BASE (tests): each source is requested at <base>/<source>/... and the private-address guard is off.
+# Exit codes: 0 done (or "no results"), 1 failed, 2 usage error, 4 the source refused or is rate limited (per-IP limits, shared with other
+# members: try again later or use another source), 5 network failure.
+import argparse
+import datetime
+import email.utils
+import fcntl
+import gzip
+import hashlib
+import html
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
+
+UA = 'mam-lookup/1.0'
+MAX_BODY = 5 * 1024 * 1024
+CACHE_TTL = 3600
+CACHE_MAX_FILES = 500
+URL_CAP = 2000
+BASE = (os.environ.get('MAM_LOOKUP_BASE') or '').rstrip('/')
+LIMIT_WORDS = re.compile(r'rate.?limit|throttl|quota|too many requests|limit.{0,20}exceeded|try again later|limit requests', re.I)
+SOURCES = {
+    'wiki': ('encyclopedia articles (Wikipedia); --page "Title" prints an article as text', 'no dates, --lang'),
+    'papers': ('scholarly papers with citation counts and open-access links (OpenAlex, Crossref as fallback)', 'dates, --lang'),
+    'arxiv': ('preprints in physics, maths, computer science, biology (arXiv)', 'dates'),
+    'pubmed': ('biomedical and life-science literature (PubMed)', 'dates'),
+    'news': ('news articles worldwide from the last months (GDELT); --country, one request per 5 s', 'dates, --lang'),
+    'hn': ('Hacker News stories and discussion', 'dates'),
+    'stack': ('programming questions and answers (Stack Exchange; --site stackoverflow)', 'dates'),
+    'github': ('code repositories (--issues: issues and pull requests)', 'dates'),
+    'books': ('books, authors, editions (Open Library)', '--lang'),
+    'place': ('places and addresses with coordinates (OpenStreetMap Nominatim, one request per second)', '--lang'),
+    'archive': ('what a URL looked like before: first, last and closest capture (Wayback Machine; --at YYYYMMDD)', 'no dates'),
+    'feed': ('the items of any RSS or Atom feed URL', 'dates'),
+    'sitemap': ('the pages a site lists: a domain or a sitemap URL (--match substring)', 'dates (lastmod)'),
+}
+LANG3 = {'en': 'eng', 'de': 'ger', 'fr': 'fre', 'es': 'spa', 'it': 'ita', 'pt': 'por', 'nl': 'dut', 'ru': 'rus', 'ja': 'jpn', 'zh': 'chi',
+         'ar': 'ara', 'sv': 'swe', 'pl': 'pol', 'tr': 'tur', 'ko': 'kor', 'da': 'dan', 'fi': 'fin', 'no': 'nor', 'cs': 'cze', 'el': 'gre'}
+LANGNAME = {'en': 'english', 'de': 'german', 'fr': 'french', 'es': 'spanish', 'it': 'italian', 'pt': 'portuguese', 'nl': 'dutch',
+            'ru': 'russian', 'ja': 'japanese', 'zh': 'chinese', 'ar': 'arabic', 'sv': 'swedish', 'pl': 'polish', 'tr': 'turkish',
+            'ko': 'korean', 'da': 'danish', 'fi': 'finnish', 'no': 'norwegian', 'cs': 'czech', 'el': 'greek'}
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=1):
+        super().__init__(msg)
+        self.code = code
+
+
+def note(msg):
+    sys.stderr.write('mam-lookup: %s\n' % msg)
+
+
+# ---------- small helpers ----------
+
+def clip(s, n=300):
+    s = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', '', str(s or '')))).strip()
+    return s if len(s) <= n else s[:n - 1].rstrip() + '\u2026'
+
+
+def parse_day(s, flag):
+    try:
+        return datetime.datetime.strptime(s, '%Y-%m-%d').date()
+    except ValueError:
+        raise Fail('%s expects YYYY-MM-DD, got "%s"' % (flag, s), 2)
+
+
+def epoch(d, end=False):
+    t = datetime.datetime(d.year, d.month, d.day, 23 if end else 0, 59 if end else 0, 59 if end else 0, tzinfo=datetime.timezone.utc)
+    return int(t.timestamp())
+
+
+def any_date(s):
+    s = (s or '').strip()
+    if not s:
+        return None
+    if re.match(r'\d{4}/\d\d/\d\d', s):
+        s = s.replace('/', '-')
+    try:
+        return email.utils.parsedate_to_datetime(s).date()
+    except (TypeError, ValueError, IndexError):
+        pass
+    try:
+        return datetime.datetime.fromisoformat(s.replace('Z', '+00:00')).date()
+    except ValueError:
+        pass
+    try:
+        return datetime.datetime.strptime(s[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+def ymd(s):
+    d = any_date(s)
+    return d.isoformat() if d else (s or '')[:10]
+
+
+def phrase_terms(q):
+    return [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', q)]
+
+
+def result(title, url, date, source, snippet='', **extra):
+    r = {'title': clip(title, 300), 'url': url, 'date': date or '', 'source': source, 'snippet': clip(snippet)}
+    r.update(extra)
+    return r
+
+
+# ---------- cache, spacing, URL guard, fetching ----------
+
+def cache_dir():
+    d = os.path.expanduser('~/.cache/mam/lookup')
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def cache_get(url):
+    try:
+        p = os.path.join(cache_dir(), hashlib.sha256(url.encode()).hexdigest() + '.cache')
+        if time.time() - os.path.getmtime(p) < CACHE_TTL:
+            with open(p, 'rb') as f:
+                return f.read()
+    except OSError:
+        pass
+    return None
+
+
+def cache_put(url, body):
+    try:
+        d = cache_dir()
+        p = os.path.join(d, hashlib.sha256(url.encode()).hexdigest() + '.cache')
+        tmp = p + '.%d.tmp' % os.getpid()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(body)
+        os.replace(tmp, p)
+        files = [os.path.join(d, n) for n in os.listdir(d) if n.endswith('.cache')]
+        if len(files) > CACHE_MAX_FILES:
+            files.sort(key=lambda x: os.path.getmtime(x))
+            for old in files[:len(files) - CACHE_MAX_FILES + 50]:
+                try:
+                    os.unlink(old)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def space_out(name, gap):
+    # at most one request per `gap` seconds across processes: a timestamp file under an exclusive lock
+    try:
+        fd = os.open(os.path.join(cache_dir(), 'gap-%s.lock' % name), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            last = float(os.read(fd, 64).decode() or 0)
+        except ValueError:
+            last = 0.0
+        wait = last + gap - time.time()
+        if wait > 0:
+            time.sleep(min(wait, gap))
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, ('%.3f' % time.time()).encode())
+    finally:
+        os.close(fd)
+
+
+def check_url(u):
+    p = urllib.parse.urlsplit(u)
+    if p.scheme not in ('http', 'https') or not p.hostname:
+        raise Fail('only http and https URLs are allowed: %s' % clip(u, 80), 2)
+    if BASE:
+        return
+    try:
+        infos = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == 'https' else 80), proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        raise Fail('cannot resolve %s: %s' % (p.hostname, e), 5)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split('%')[0])
+        if getattr(ip, 'ipv4_mapped', None):
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            raise Fail('refusing to read a loopback, private or link-local address (%s)' % p.hostname, 2)
+
+
+class _Redirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, guard):
+        self.guard = guard
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.guard:
+            check_url(urllib.parse.urljoin(req.full_url, newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def gunzip_capped(b):
+    d = zlib.decompressobj(31)
+    out = d.decompress(b, MAX_BODY + 1)
+    if len(out) > MAX_BODY:
+        raise Fail('response is larger than 5 MB', 5)
+    return out
+
+
+def refusal(name, code, body):
+    text = ''
+    try:
+        j = json.loads(body.decode('utf-8', 'replace'))
+        if isinstance(j, dict):
+            m = j.get('error_message') or j.get('message') or j.get('error') or (j.get('meta') or {}).get('notice')
+            text = m if isinstance(m, str) else json.dumps(m)
+    except ValueError:
+        pass
+    text = clip(text or body.decode('utf-8', 'replace'), 200) or 'no explanation'
+    return Fail('%s refused the request (HTTP %s): "%s". The keyless limits are per IP address and shared with other members: try again '
+                'later or use another source.' % (name, code, text), 4)
+
+
+def fetch(name, real_url, guard=False, gap=0, headers=None):
+    """GET one URL (or <base>/<name>/... under MAM_LOOKUP_BASE); returns the body bytes."""
+    url = real_url
+    if BASE and not guard:
+        pr = urllib.parse.urlsplit(real_url)
+        url = '%s/%s%s%s' % (BASE, name, pr.path, '?' + pr.query if pr.query else '')
+    if guard:
+        check_url(url)
+    if not ARGS.no_cache:
+        hit = cache_get(url)
+        if hit is not None:
+            return hit
+    if gap:
+        space_out(name, gap)
+    h = {'User-Agent': UA, 'Accept-Encoding': 'gzip'}
+    h.update(headers or {})
+    opener = urllib.request.build_opener(_Redirect(guard))
+    try:
+        with opener.open(urllib.request.Request(url, headers=h), timeout=10) as r:
+            buf, t0 = b'', time.time()
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > MAX_BODY:
+                    raise Fail('response is larger than 5 MB', 5)
+                if time.time() - t0 > 30:
+                    raise Fail('%s answered too slowly' % name, 5)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(4096)
+            if body[:2] == b'\x1f\x8b':
+                body = gunzip_capped(body)
+        except Exception:
+            body = b''
+        if e.code in (429, 403) or (e.code in (400, 420, 502, 503) and LIMIT_WORDS.search(body.decode('utf-8', 'replace'))):
+            raise refusal(name, e.code, body)
+        raise Fail('%s answered HTTP %s%s' % (name, e.code, ': ' + clip(body.decode('utf-8', 'replace'), 160) if body else ''),
+                   5 if e.code >= 500 else 1)
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError) as e:
+        raise Fail('cannot reach %s (%s)' % (name, getattr(e, 'reason', e)), 5)
+    if buf[:2] == b'\x1f\x8b':
+        buf = gunzip_capped(buf)
+    cache_put(url, buf)
+    return buf
+
+
+def get_json(name, url, **kw):
+    body = fetch(name, url, **kw)
+    try:
+        return json.loads(body.decode('utf-8', 'replace'))
+    except ValueError:
+        raise Fail('%s did not answer with JSON: "%s"' % (name, clip(body.decode('utf-8', 'replace'), 160)), 1)
+
+
+def qs(params):
+    return urllib.parse.urlencode([(k, v) for k, v in params if v is not None and v != ''])
+
+
+def parse_xml(body):
+    text = body.decode('utf-8', 'replace').lstrip('\ufeff \t\r\n')
+    while True:
+        text = text.lstrip()
+        if text.startswith('<?'):
+            i = text.find('?>')
+            text = text[i + 2:] if i >= 0 else ''
+        elif text.startswith('<!--'):
+            i = text.find('-->')
+            text = text[i + 3:] if i >= 0 else ''
+        elif text.startswith('<!'):
+            raise Fail('refusing XML that has a DOCTYPE or entity declaration', 1)
+        else:
+            break
+    try:
+        return ET.fromstring(body)
+    except ET.ParseError as e:
+        raise Fail('not valid XML: %s' % e, 1)
+
+
+def local(el):
+    return el.tag.split('}')[-1] if isinstance(el.tag, str) else ''
+
+
+def child_text(el, *names):
+    for c in el:
+        if local(c) in names and (c.text or '').strip():
+            return c.text.strip()
+    return ''
+
+
+# ---------- the sources ----------
+
+def need_query(a):
+    q = ' '.join(a.query).strip()
+    if not q:
+        raise Fail('%s needs a query' % a.cmd, 2)
+    return q
+
+
+def unsupported(a, **which):
+    for flag, ok in which.items():
+        if getattr(a, flag, None) and not ok:
+            note('--%s is ignored by "%s" (no support in that source)' % (flag, a.cmd))
+
+
+def cmd_wiki(a):
+    unsupported(a, since=False, until=False)
+    lang = re.sub(r'[^a-z-]', '', (a.lang or 'en').lower()) or 'en'
+    host = 'https://%s.wikipedia.org/w/api.php' % lang
+    if a.page:
+        j = get_json('wiki', host + '?' + qs([('action', 'query'), ('prop', 'extracts'), ('explaintext', 1), ('exlimit', 1), ('redirects', 1),
+                                              ('titles', a.page), ('format', 'json'), ('formatversion', 2)]))
+        pages = (j.get('query') or {}).get('pages') or []
+        if not pages or pages[0].get('missing') or not pages[0].get('extract'):
+            return []
+        p = pages[0]
+        url = 'https://%s.wikipedia.org/wiki/%s' % (lang, urllib.parse.quote(p['title'].replace(' ', '_'), safe='_(),:'))
+        return [result(p['title'], url, '', 'Wikipedia', '', text=p['extract'][:20000])]
+    q = need_query(a)
+    j = get_json('wiki', host + '?' + qs([('action', 'query'), ('list', 'search'), ('srsearch', q), ('srlimit', a.n), ('format', 'json')]))
+    out = []
+    for h in (j.get('query') or {}).get('search', []):
+        url = 'https://%s.wikipedia.org/wiki/%s' % (lang, urllib.parse.quote(h['title'].replace(' ', '_'), safe='_(),:'))
+        out.append(result(h['title'], url, ymd(h.get('timestamp')), 'Wikipedia', h.get('snippet')))
+    return out
+
+
+def abstract_of(inv):
+    if not isinstance(inv, dict):
+        return ''
+    words = {}
+    for w, pos in inv.items():
+        for p in pos:
+            words[p] = w
+    return ' '.join(words[k] for k in sorted(words)[:80])
+
+
+def authors_line(names):
+    names = [n for n in names if n]
+    return ', '.join(names[:3]) + (' et al.' if len(names) > 3 else '')
+
+
+def papers_openalex(a, q):
+    flt = []
+    if a.since:
+        flt.append('from_publication_date:' + a.since)
+    if a.until:
+        flt.append('to_publication_date:' + a.until)
+    if a.lang:
+        flt.append('language:' + a.lang.lower())
+    j = get_json('papers', 'https://api.openalex.org/works?' + qs([
+        ('search', q), ('per-page', a.n), ('filter', ','.join(flt)),
+        ('select', 'id,title,doi,publication_date,publication_year,cited_by_count,authorships,primary_location,open_access,abstract_inverted_index')]))
+    out = []
+    for w in j.get('results', []):
+        doi = w.get('doi') or ''
+        oa = (w.get('open_access') or {}).get('oa_url') or ''
+        venue = (((w.get('primary_location') or {}).get('source')) or {}).get('display_name') or ''
+        names = [((x.get('author') or {}).get('display_name')) for x in w.get('authorships') or []]
+        cited = w.get('cited_by_count') or 0
+        detail = ' \u00b7 '.join(x for x in [authors_line(names), venue, 'cited by %d' % cited, doi.replace('https://doi.org/', 'doi:')] if x)
+        out.append(result(w.get('title') or '(untitled)', oa or doi or w.get('id', ''), w.get('publication_date') or str(w.get('publication_year') or ''),
+                          'OpenAlex', abstract_of(w.get('abstract_inverted_index')), detail=detail, authors=names, venue=venue,
+                          cited_by=cited, doi=doi, open_access_url=oa))
+    return out
+
+
+def papers_crossref(a, q):
+    flt = []
+    if a.since:
+        flt.append('from-pub-date:' + a.since)
+    if a.until:
+        flt.append('until-pub-date:' + a.until)
+    j = get_json('crossref', 'https://api.crossref.org/works?' + qs([
+        ('query', q), ('rows', a.n), ('filter', ','.join(flt)),
+        ('select', 'title,DOI,author,issued,container-title,is-referenced-by-count,URL,abstract')]))
+    out = []
+    for w in (j.get('message') or {}).get('items', []):
+        parts = ((w.get('issued') or {}).get('date-parts') or [[]])[0]
+        date = '-'.join('%02d' % int(x) if i else str(x) for i, x in enumerate(parts) if x)
+        names = [' '.join(x for x in [p.get('given'), p.get('family')] if x) or p.get('name') for p in w.get('author') or []]
+        venue = (w.get('container-title') or [''])[0]
+        cited = w.get('is-referenced-by-count') or 0
+        doi = w.get('DOI') or ''
+        detail = ' \u00b7 '.join(x for x in [authors_line(names), venue, 'cited by %d' % cited, 'doi:' + doi if doi else ''] if x)
+        out.append(result((w.get('title') or ['(untitled)'])[0], w.get('URL') or ('https://doi.org/' + doi), date, 'Crossref', w.get('abstract'),
+                          detail=detail, authors=names, venue=venue, cited_by=cited, doi=doi and 'https://doi.org/' + doi, open_access_url=''))
+    return out
+
+
+def cmd_papers(a):
+    q = need_query(a)
+    try:
+        return papers_openalex(a, q)
+    except (Fail, KeyError, TypeError, AttributeError) as e:
+        note('OpenAlex failed (%s); trying Crossref' % (clip(e, 160)))
+    if a.lang:
+        note('--lang is ignored by Crossref')
+    return papers_crossref(a, q)
+
+
+def cmd_arxiv(a):
+    unsupported(a, lang=False)
+    terms = ['all:"%s"' % t if ' ' in t else 'all:%s' % t for t in phrase_terms(need_query(a))]
+    sq = ' AND '.join(terms)
+    if a.since or a.until:
+        lo = (a.since or '1991-01-01').replace('-', '') + '0000'
+        hi = (a.until or '2999-12-31').replace('-', '') + '2359'
+        sq += ' AND submittedDate:[%s TO %s]' % (lo, hi)
+    root = parse_xml(fetch('arxiv', 'https://export.arxiv.org/api/query?' + qs([
+        ('search_query', sq), ('max_results', a.n), ('sortBy', 'relevance')])))
+    out = []
+    for e in root:
+        if local(e) != 'entry':
+            continue
+        names = [child_text(x, 'name') for x in e if local(x) == 'author']
+        cats = [x.get('term') for x in e if local(x) == 'category' and x.get('term')]
+        link = child_text(e, 'id')
+        out.append(result(child_text(e, 'title'), link, ymd(child_text(e, 'published')), 'arXiv', child_text(e, 'summary'),
+                          detail=' \u00b7 '.join(x for x in [authors_line(names), ', '.join(cats[:3])] if x), authors=names))
+    return out
+
+
+def cmd_pubmed(a):
+    unsupported(a, lang=False)
+    q = need_query(a)
+    p = [('db', 'pubmed'), ('term', q), ('retmax', a.n), ('retmode', 'json'), ('sort', 'relevance')]
+    if a.since or a.until:
+        p += [('datetype', 'pdat'), ('mindate', (a.since or '1800-01-01').replace('-', '/')), ('maxdate', (a.until or '3000-12-31').replace('-', '/'))]
+    ids = ((get_json('pubmed', 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?' + qs(p)).get('esearchresult')) or {}).get('idlist') or []
+    if not ids:
+        return []
+    j = (get_json('pubmed', 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?' + qs([
+        ('db', 'pubmed'), ('id', ','.join(ids)), ('retmode', 'json')])).get('result')) or {}
+    out = []
+    for i in ids:
+        d = j.get(i)
+        if not isinstance(d, dict):
+            continue
+        names = [x.get('name') for x in d.get('authors') or []]
+        doi = next((x.get('value') for x in d.get('articleids') or [] if x.get('idtype') == 'doi'), '')
+        out.append(result(d.get('title') or '(untitled)', 'https://pubmed.ncbi.nlm.nih.gov/%s/' % i, ymd(d.get('sortpubdate') or d.get('pubdate')),
+                          'PubMed', '', detail=' \u00b7 '.join(x for x in [authors_line(names), d.get('fulljournalname') or d.get('source'),
+                                                                          'doi:' + doi if doi else ''] if x),
+                          authors=names, venue=d.get('fulljournalname') or d.get('source') or '', doi=doi))
+    return out
+
+
+def cmd_news(a):
+    return news_gdelt(a, need_query(a))
+
+
+def news_gdelt(a, q):
+    if a.lang:
+        q += ' sourcelang:' + LANGNAME.get(a.lang.lower(), a.lang.lower())
+    if a.country:
+        q += ' sourcecountry:' + a.country.lower().replace(' ', '')
+    p = [('query', q), ('mode', 'artlist'), ('format', 'json'), ('maxrecords', a.n), ('sort', 'hybridrel')]
+    if a.since:
+        p.append(('startdatetime', a.since.replace('-', '') + '000000'))
+    if a.until:
+        p.append(('enddatetime', a.until.replace('-', '') + '235959'))
+    j = get_json('news', 'https://api.gdeltproject.org/api/v2/doc/doc?' + qs(p), gap=0 if BASE else 5)
+    out = []
+    for r in j.get('articles') or []:
+        sd = r.get('seendate') or ''
+        out.append(result(r.get('title'), r.get('url'), '%s-%s-%s' % (sd[:4], sd[4:6], sd[6:8]) if len(sd) >= 8 else '', r.get('domain') or 'GDELT',
+                          ' \u00b7 '.join(x for x in [r.get('sourcecountry'), r.get('language')] if x)))
+    return out
+
+
+def cmd_hn(a):
+    unsupported(a, lang=False)
+    q = need_query(a)
+    dated = bool(a.since or a.until)
+    nf = []
+    if a.since:
+        nf.append('created_at_i>=%d' % epoch(parse_day(a.since, '--since')))
+    if a.until:
+        nf.append('created_at_i<=%d' % epoch(parse_day(a.until, '--until'), True))
+    j = get_json('hn', 'https://hn.algolia.com/api/v1/%s?' % ('search_by_date' if dated else 'search') + qs([
+        ('query', q), ('tags', 'story'), ('hitsPerPage', a.n), ('numericFilters', ','.join(nf))]))
+    out = []
+    for h in j.get('hits') or []:
+        oid = h.get('objectID')
+        discuss = 'https://news.ycombinator.com/item?id=%s' % oid
+        out.append(result(h.get('title') or h.get('story_title'), h.get('url') or discuss, ymd(h.get('created_at')), 'Hacker News',
+                          '%s points \u00b7 %s comments \u00b7 %s' % (h.get('points') or 0, h.get('num_comments') or 0, discuss),
+                          points=h.get('points') or 0, comments=h.get('num_comments') or 0, discussion=discuss))
+    return out
+
+
+def cmd_stack(a):
+    unsupported(a, lang=False)
+    q = need_query(a)
+    p = [('q', q), ('site', a.site), ('pagesize', a.n), ('order', 'desc'), ('sort', 'relevance')]
+    if a.since:
+        p.append(('fromdate', epoch(parse_day(a.since, '--since'))))
+    if a.until:
+        p.append(('todate', epoch(parse_day(a.until, '--until'), True)))
+    j = get_json('stack', 'https://api.stackexchange.com/2.3/search/advanced?' + qs(p))
+    out = []
+    for h in j.get('items') or []:
+        d = datetime.datetime.fromtimestamp(h.get('creation_date') or 0, datetime.timezone.utc).date().isoformat()
+        out.append(result(h.get('title'), h.get('link'), d, 'Stack Exchange (%s)' % a.site,
+                          'score %s \u00b7 %s answers%s \u00b7 %s' % (h.get('score'), h.get('answer_count'),
+                                                                       ' (accepted)' if h.get('accepted_answer_id') else '', ', '.join(h.get('tags') or [])),
+                          score=h.get('score'), answers=h.get('answer_count'), answered=bool(h.get('is_answered'))))
+    return out
+
+
+def cmd_github(a):
+    unsupported(a, lang=False)
+    q = need_query(a)
+    if a.since or a.until:
+        q += ' created:' + (('%s..%s' % (a.since, a.until)) if a.since and a.until else ('>=' + a.since if a.since else '<=' + a.until))
+    j = get_json('github', 'https://api.github.com/search/%s?' % ('issues' if a.issues else 'repositories') +
+                 qs([('q', q), ('per_page', a.n)]), headers={'Accept': 'application/vnd.github+json'})
+    out = []
+    for h in j.get('items') or []:
+        if a.issues:
+            repo = (h.get('repository_url') or '').replace('https://api.github.com/repos/', '')
+            out.append(result(h.get('title'), h.get('html_url'), ymd(h.get('created_at')), 'GitHub issues',
+                              '%s \u00b7 %s \u00b7 %s comments \u00b7 %s' % (repo, h.get('state'), h.get('comments'), h.get('body') or ''),
+                              repo=repo, state=h.get('state')))
+        else:
+            out.append(result(h.get('full_name'), h.get('html_url'), ymd(h.get('pushed_at')), 'GitHub',
+                              '%s stars \u00b7 %s \u00b7 %s' % (h.get('stargazers_count'), h.get('language') or 'n/a', h.get('description') or ''),
+                              stars=h.get('stargazers_count'), language=h.get('language')))
+    return out
+
+
+def cmd_books(a):
+    unsupported(a, since=False, until=False)
+    q = need_query(a)
+    j = get_json('books', 'https://openlibrary.org/search.json?' + qs([
+        ('q', q), ('limit', a.n), ('language', LANG3.get((a.lang or '').lower(), a.lang)),
+        ('fields', 'key,title,author_name,first_publish_year,edition_count,number_of_pages_median,subject')]))
+    out = []
+    for d in j.get('docs') or []:
+        names = d.get('author_name') or []
+        out.append(result(d.get('title'), 'https://openlibrary.org' + d.get('key', ''), str(d.get('first_publish_year') or ''), 'Open Library',
+                          '%s \u00b7 %s editions \u00b7 %s' % (authors_line(names) or 'unknown author', d.get('edition_count') or 0,
+                                                              ', '.join((d.get('subject') or [])[:4])), authors=names))
+    return out
+
+
+def lookup_contact():
+    """The operator's contact for the place source: the environment, then the product's settings.env beside bin/."""
+    v = (os.environ.get('MAM_LOOKUP_CONTACT') or '').strip()
+    if not v:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'settings.env')) as f:
+                for line in f:
+                    if line.startswith('MAM_LOOKUP_CONTACT='):
+                        v = line.split('=', 1)[1].strip()
+        except OSError:
+            pass
+    return v if re.fullmatch(r'[\x21-\x7e]{1,200}', v) else ''
+
+
+def cmd_place(a):
+    unsupported(a, since=False, until=False)
+    q = need_query(a)
+    contact = lookup_contact()
+    if not contact:
+        raise Fail('the place source is not set up on this install: its operator has to set MAM_LOOKUP_CONTACT first '
+                   '(OpenStreetMap Nominatim asks every application to name itself). Use another source or a web search.', 1)
+    j = get_json('place', 'https://nominatim.openstreetmap.org/search?' + qs([
+        ('q', q), ('format', 'jsonv2'), ('limit', a.n), ('accept-language', a.lang)]), gap=1.05,
+        headers={'User-Agent': '%s (%s)' % (UA, contact)})
+    out = []
+    for h in j if isinstance(j, list) else []:
+        lat, lon = h.get('lat'), h.get('lon')
+        out.append(result(h.get('display_name') or h.get('name'), 'https://www.openstreetmap.org/%s/%s' % (h.get('osm_type'), h.get('osm_id')), '',
+                          'OpenStreetMap', '%s/%s \u00b7 lat %s, lon %s' % (h.get('category'), h.get('type'), lat, lon),
+                          name=h.get('name'), type=h.get('type'), category=h.get('category'), lat=lat, lon=lon,
+                          map='https://www.openstreetmap.org/?mlat=%s&mlon=%s#map=16/%s/%s' % (lat, lon, lat, lon)))
+    return out
+
+
+def cmd_archive(a):
+    unsupported(a, since=False, until=False, lang=False)
+    target = need_query(a)
+    check_url(target if '://' in target else 'http://' + target)
+    if a.at and not re.fullmatch(r'\d{4,14}', a.at):
+        raise Fail('--at expects YYYYMMDD', 2)
+    out = []
+
+    def snap(label, ts, orig):
+        out.append(result('%s: %s' % (label, orig), 'https://web.archive.org/web/%s/%s' % (ts, orig),
+                          '%s-%s-%s' % (ts[:4], ts[4:6], ts[6:8]), 'Wayback Machine', 'capture %s' % ts))
+
+    j = get_json('archive', 'https://archive.org/wayback/available?' + qs([('url', target), ('timestamp', a.at)]))
+    c = (j.get('archived_snapshots') or {}).get('closest')
+    if c and c.get('available'):
+        snap('closest to %s' % a.at if a.at else 'most recent', c['timestamp'], target)
+        out[-1]['url'] = c['url'].replace('http://', 'https://', 1)
+    if not out:
+        return []
+    for label, lim in (('first capture', '1'), ('last capture', '-1')):
+        rows = get_json('archive', 'https://web.archive.org/cdx/search/cdx?' + qs([('url', target), ('output', 'json'), ('limit', lim), ('fastLatest', 'true' if lim == '-1' else None)]))
+        if isinstance(rows, list) and len(rows) > 1:
+            snap(label, rows[1][1], rows[1][2])
+    return out
+
+
+def cmd_feed(a):
+    unsupported(a, lang=False)
+    root = parse_xml(fetch('feed', need_query(a), guard=True))
+    title = ''
+    for c in root.iter():
+        if local(c) == 'title' and c.text:
+            title = c.text.strip()
+            break
+    since = parse_day(a.since, '--since') if a.since else None
+    until = parse_day(a.until, '--until') if a.until else None
+    out = []
+    for e in root.iter():
+        if local(e) not in ('item', 'entry'):
+            continue
+        link = ''
+        for c in e:
+            if local(c) == 'link':
+                href = c.get('href')
+                if href and c.get('rel', 'alternate') == 'alternate':
+                    link = href
+                    break
+                if (c.text or '').strip():
+                    link = c.text.strip()
+        d = any_date(child_text(e, 'pubDate', 'published', 'updated', 'date'))
+        if (since and (not d or d < since)) or (until and (not d or d > until)):
+            continue
+        out.append(result(child_text(e, 'title') or '(untitled)', link, d.isoformat() if d else '', clip(title, 60) or 'feed',
+                          child_text(e, 'description', 'summary', 'content', 'encoded')))
+        if len(out) >= a.n:
+            break
+    return out
+
+
+def cmd_sitemap(a):
+    unsupported(a, lang=False)
+    arg = need_query(a)
+    if '://' not in arg:
+        arg = 'https://' + arg
+    check_url(arg)
+    pr = urllib.parse.urlsplit(arg)
+    origin = '%s://%s' % (pr.scheme, pr.netloc)
+    if pr.path not in ('', '/') and (pr.path.endswith(('.xml', '.xml.gz')) or 'sitemap' in pr.path.lower()):
+        maps = [arg]
+    else:
+        maps = []
+        try:
+            for line in fetch('sitemap', origin + '/robots.txt', guard=True).decode('utf-8', 'replace').splitlines():
+                m = re.match(r'\s*sitemap\s*:\s*(\S+)', line, re.I)
+                if m and m.group(1) not in maps:
+                    maps.append(m.group(1))
+        except Fail as e:
+            if e.code == 4:
+                raise
+        maps = maps[:5] or [origin + '/sitemap.xml']
+    since = parse_day(a.since, '--since') if a.since else None
+    until = parse_day(a.until, '--until') if a.until else None
+    urls, fetched = [], 0
+
+    def read_map(u, depth):
+        nonlocal fetched
+        fetched += 1
+        root = parse_xml(fetch('sitemap', u, guard=True))
+        for e in root:
+            if len(urls) >= URL_CAP:
+                return
+            kind = local(e)
+            loc = child_text(e, 'loc')
+            if kind == 'url' and loc:
+                urls.append((loc, child_text(e, 'lastmod')))
+            elif kind == 'sitemap' and loc and depth == 0 and fetched < 11:
+                try:
+                    read_map(loc, 1)
+                except Fail as ex:
+                    if ex.code == 4:
+                        raise
+                    note('skipping %s (%s)' % (clip(loc, 80), ex))
+
+    for m in maps:
+        try:
+            read_map(m, 0)
+        except Fail as e:
+            if e.code == 4:
+                raise
+            if m == maps[-1] and not urls:
+                if 'HTTP 404' in str(e):
+                    raise Fail('%s publishes no sitemap (none named in its robots.txt, none at %s)' % (pr.netloc, clip(m, 80)), 1)
+                raise
+    out = []
+    for loc, lm in urls:
+        d = any_date(lm)
+        if a.match and a.match.lower() not in loc.lower():
+            continue
+        if (since and (not d or d < since)) or (until and (not d or d > until)):
+            continue
+        out.append(result(loc, loc, d.isoformat() if d else '', urllib.parse.urlsplit(loc).netloc or 'sitemap'))
+        if len(out) >= a.n:
+            break
+    return out
+
+
+COMMANDS = {k: globals()['cmd_' + k] for k in SOURCES}
+
+
+# ---------- output and entry ----------
+
+def emit(results, as_json):
+    if as_json:
+        print(json.dumps(results, ensure_ascii=False))
+        return
+    if not results:
+        print('no results')
+        return
+    blocks = []
+    for r in results:
+        lines = [r['title']]
+        meta = ' \u00b7 '.join(x for x in [r['date'], r['source']] if x)
+        if meta:
+            lines.append(meta)
+        if r['url'] and r['url'] != r['title']:
+            lines.append(r['url'])
+        if r.get('detail'):
+            lines.append(clip(r['detail']))
+        if r['snippet']:
+            lines.append(r['snippet'])
+        blocks.append('\n'.join(lines))
+    if len(results) == 1 and results[0].get('text'):
+        blocks[0] += '\n\n' + results[0]['text']
+    print('\n\n'.join(blocks))
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('-n', type=int, default=8, help='results (default 8, max 25)')
+    common.add_argument('--since', metavar='YYYY-MM-DD')
+    common.add_argument('--until', metavar='YYYY-MM-DD')
+    common.add_argument('--lang', metavar='xx')
+    common.add_argument('--json', action='store_true')
+    common.add_argument('--no-cache', action='store_true')
+    ap = argparse.ArgumentParser(prog='mam-lookup', description='Free research sources, no key needed. Run "mam-lookup sources" for the list.')
+    sub = ap.add_subparsers(dest='cmd', metavar='source')
+    sub.required = True
+    sub.add_parser('sources', help='list the sources')
+    for name, (desc, _) in SOURCES.items():
+        p = sub.add_parser(name, parents=[common], help=desc, description=desc)
+        p.add_argument('query', nargs='*')
+        if name == 'wiki':
+            p.add_argument('--page', metavar='TITLE', help='print the plain-text article')
+        if name == 'news':
+            p.add_argument('--country', metavar='NAME', help='source country, e.g. germany or GM')
+        if name == 'stack':
+            p.add_argument('--site', default='stackoverflow')
+        if name == 'github':
+            p.add_argument('--issues', action='store_true', help='search issues and pull requests')
+        if name == 'archive':
+            p.add_argument('--at', metavar='YYYYMMDD', help='the capture closest to this date')
+        if name == 'sitemap':
+            p.add_argument('--match', metavar='TEXT', help='keep URLs containing this text')
+    return ap
+
+
+ARGS = argparse.Namespace(no_cache=False)
+
+
+def main(argv):
+    global ARGS
+    a = build_parser().parse_args(argv)
+    ARGS = a
+    if a.cmd == 'sources':
+        for name, (desc, caps) in SOURCES.items():
+            print('%-8s %s [%s]' % (name, desc, caps))
+        return 0
+    if a.n < 1:
+        raise Fail('-n must be at least 1', 2)
+    if a.n > 25:
+        note('-n limited to 25')
+        a.n = 25
+    since = parse_day(a.since, '--since') if a.since else None
+    until = parse_day(a.until, '--until') if a.until else None
+    if since and until and since > until:
+        raise Fail('--since is after --until', 2)
+    emit(COMMANDS[a.cmd](a), a.json)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        note(str(e))
+        sys.exit(e.code)
+    except BrokenPipeError:
+        sys.exit(0)

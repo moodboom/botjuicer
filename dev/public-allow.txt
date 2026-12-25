@@ -1,0 +1,34 @@
+# dev/public-allow.txt: findings of dev/public-check.sh that were READ and are not a secret, one per line:
+#   <path>:<class>=<lines> <reason>
+# The check does not count a finding that has an entry with the same number of lines. It fails on an entry that matches nothing
+# any more (remove the line) and on a listed file whose count changed (read the file again, then correct the number).
+# A new line here means: someone opened the file and the value is invented, a placeholder, or no value at all. Say which.
+
+# --- placeholders and names, no value
+connect/unix/install.sh:password-assign=1 the placeholder __MAM_TOKEN__, which the server replaces when it serves the installer
+connect/windows/install.ps1:password-assign=1 the placeholder __MAM_TOKEN__, which the server replaces when it serves the installer
+server/lib/chatd.js:password-assign=1 the NAME of a key in the key-value table (KV_SECRET), not a secret
+server/lib/oauth.js:password-assign=2 the public token endpoints of Google and Apple (URLs)
+
+# --- invented values of the stubs that the curl suites and the local dev stack run against
+dev/stubs/fake-ops.js:ssh-public-key=3 key text of the fake workspace ops: the letters AAAAFAKE / AAAAREPO, not a key
+dev/stubs/fake-sandbox.js:password-assign=1 the fake sandbox's shared secret, a fixed word
+dev/stubs/github-stub.js:password-assign=1 the GitHub stub's token, a fixed word
+
+# --- invented values the tests need
+test/chat/bridge-env.test.js:password-assign=3 invented words (from-the-caller, key-of-the-caller, key-of-the-server) that the stand-in claude must not or must see
+test/chat/chatd.test.js:password-assign=1 the fake chat agent's secret, a fixed word
+test/helpers.js:password-assign=1 the fake agent's secret, a fixed word
+test/lib/agent-unix.test.js:ssh-public-key=2 invented key text (the ed25519 header followed by a word)
+test/lib/bridge-sandbox.test.js:password-assign=3 a wrong secret and two invented login tokens written to temp credential files
+test/lib/chatd-ttyd.test.js:password-assign=1 a wrong secret, a fixed word
+test/lib/connect.test.js:ssh-public-key=2 invented key text (the ed25519 header followed by a word)
+test/lib/firecrawl.test.js:firecrawl-key=1 two invented keys (hex digits in order, and "bad" repeated) that the fake Firecrawl accepts and refuses
+test/lib/inbox.test.js:password-assign=1 a wrong mailbox password for the fake IMAP server
+test/lib/relay.test.js:ssh-public-key=2 invented key text (the ed25519 header followed by a word)
+test/modules/billing-stripe/billing.test.js:password-assign=1 an invented webhook secret and API key (words) for the fake Stripe
+test/routes/connect.test.js:ssh-public-key=4 invented key text (the ed25519 header followed by a word; one rsa line of letters)
+test/routes/firecrawl.test.js:firecrawl-key=1 an invented key (hex digits in order) that the fake Firecrawl accepts
+test/routes/projects.test.js:ssh-public-key=2 the fake workspace ops' key text (AAAAFAKE), not a key
+test/sandbox/mam-ops.test.js:password-assign=1 an invented login token written to a temp credentials file
+test/sandbox/mam-ops.test.js:ssh-public-key=4 invented host key text (the ed25519 header followed by a word)

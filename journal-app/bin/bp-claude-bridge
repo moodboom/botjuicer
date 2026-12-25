@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+#
+# bp-claude-bridge — run Claude headlessly for the todo chat. Two auth modes:
+#
+# DEFAULT (BP_CHAT_AUTH unset) — OUR Anthropic API key. Product posture: the chat runs the unmodified `claude` CLI the way the
+# Agent SDK does — on OUR key under the Commercial Terms, billed to us, capped per user.
+# Never a Claude.ai login, never branded "Claude Code". The CLI can only use the key:
+# CLAUDE_CONFIG_DIR points at a per-member directory that holds no credential.
+#
+# MEMBER (BP_CHAT_AUTH=member) — runs inside the member's own sandbox (mam-chatd) on the
+# member's OWN Claude login (docs/design/chat-member-login.md): ANTHROPIC_API_KEY is unset and
+# no key file is read, CLAUDE_CONFIG_DIR is the member's login dir (BP_CHAT_CONFIG_DIR,
+# default $HOME/.claude), and there is no --max-budget-usd (their plan, their limits).
+# Nothing about their credential leaves the sandbox.
+#
+# CLAUDE_CODE_OAUTH_TOKEN is never taken from the caller's environment, in either mode. In member mode the workspace's session
+# environment (~/.config/mam/env.d/*.sh, the same files a terminal's shell sources: docs/modules.md) is sourced before claude starts.
+# --restricted ignores every settings file (so no apiKeyHelper/hook can swap the auth). NOTE:
+# `--bare` would make this explicit but strips the tool set to Bash/Edit/Read —
+# WebSearch/WebFetch vanish even when --tools names them (claude 2.1.310) — so the
+# bridge does not use it.
+#
+# Invoked by rest.php bp_claude_send (one-shot; directly, or via `sudo -n -u <user>`
+# when BP_CLAUDE_SUDO_USER is set) and by the bp-chat-ws daemon (persistent mode).
+#
+# Protocol (one-shot):
+#   stdin  : one JSON object {"message": str, "session_id": str|null, "model": str|null,
+#                             "stream": bool|null, "user_id": int|null}
+#   stdout : claude's `--output-format json` result object (verbatim; `stream` truthy
+#            = stream-json token deltas instead). Config errors are reported the same
+#            way: {"is_error":true,"result":"..."} with exit 0 so the caller shows them.
+#
+# Persistent mode (BP_CHAT_STREAM=1, the daemon's WARM process): stdin is a continuous
+# stream-json USER message stream; config comes via env — BP_CHAT_MODEL (default haiku),
+# BP_CHAT_SESSION (UUID-checked → --resume), BP_CHAT_TODO_ID (passed to the MCP server).
+#
+# Env (all optional except the key and the user):
+#   BP_CHAT_AUTH           unset (our key) | member (the member's own login; see above)
+#   BP_CHAT_CONFIG_DIR     member mode: the claude config dir (default $HOME/.claude)
+#   BP_CHAT_TOOLS          forwarded to the MCP server (member mode: app tools URL)
+#   ANTHROPIC_API_KEY      our key; else read from BP_ANTHROPIC_KEY_FILE
+#   BP_ANTHROPIC_KEY_FILE  default ${MAM_SECRETS_DIR:-$HOME/.config/my-ai-mind}/anthropic.key
+#   BP_CHAT_UID            the member's WP user id (overrides the payload's user_id); REQUIRED
+#   BP_CHAT_ROOT           per-user state root, default ${XDG_STATE_HOME:-$HOME/.local/state}/my-ai-mind/chat
+#                          → $BP_CHAT_ROOT/u<uid>/{work,claude,uploads,mcp.json}
+#   BP_UPLOADS_DIR         where this user's journal images land (Read-allowed); default <udir>/uploads (member mode: ~/.claw-uploads)
+#   BP_CHAT_MAX_USD        hard per-turn spend cap passed to claude (default 0.50)
+#   BP_MODEL_HAIKU/SONNET/OPUS/FABLE  API model ids behind the chat aliases
+#   BP_CLAUDE_BIN          the claude binary (default: first `claude` on PATH)
+#   MAM_WP_PATH            forwarded to the bp_journal MCP server
+#
+# Hardening:
+#   - --restricted + --tools Read,WebSearch,WebFetch: no Bash/Edit/Write/… exist at all;
+#     user/project/local settings files are ignored (no hooks, no apiKeyHelper)
+#   - Read is pre-approved ONLY for the user's uploads dir; WebSearch/WebFetch pre-approved
+#     (headless has no permission prompt). MCP: ONLY our bp_journal server (--strict-mcp-config),
+#     so fetched web content can never drive a connector
+#   - per-user cwd + CLAUDE_CONFIG_DIR: sessions, settings and --resume are per member
+#   - --max-budget-usd per turn (default mode only); hard wall-clock timeout on one-shot
+#   - message is fed over stdin, session ids are UUID-validated, user id is digits-only
+set -euo pipefail
+
+export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}"
+# A subscription token is never used with OUR API key, and none is taken from the caller.
+unset CLAUDE_CODE_OAUTH_TOKEN
+export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+APPDIR="$(cd "$HERE/.." && pwd)"
+CHATMD="$APPDIR/chat/CLAUDE.md"                   # the chat's standing user-facing context
+MCP_SERVER="${BP_MCP_SERVER:-$HERE/../../server/chat/mcp.js}" # the product MCP (the app and mam-chatd always set BP_MCP_SERVER)
+
+STREAM_MODE=0; [ "${BP_CHAT_STREAM:-}" = "1" ] && STREAM_MODE=1
+
+fail() {  # config/usage error → same shape the chat already understands
+	if [ "$STREAM_MODE" = 1 ]; then printf 'bp-claude-bridge: %s\n' "$1" >&2; exit 1; fi
+	python3 -c 'import json,sys; print(json.dumps({"is_error": True, "result": sys.argv[1]}))' "$1"
+	exit 0
+}
+
+# ── Auth: OUR API key (default), or the member's own login (BP_CHAT_AUTH=member) ──
+MEMBER_AUTH=0; [ "${BP_CHAT_AUTH:-}" = "member" ] && MEMBER_AUTH=1
+if [ "$MEMBER_AUTH" = 1 ]; then
+	unset ANTHROPIC_API_KEY
+	# the workspace's session environment, as a terminal of this workspace gets it (claw-attach); a file that fails does not stop the chat
+	set +eu; for f in "${HOME:-/nonexistent}"/.config/mam/env.d/*.sh; do [ -r "$f" ] && (. "$f") >/dev/null 2>&1 && . "$f"; done; set -eu
+elif [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+	KEYFILE="${BP_ANTHROPIC_KEY_FILE:-${MAM_SECRETS_DIR:-${HOME:-/nonexistent}/.config/my-ai-mind}/anthropic.key}"
+	if [ -r "$KEYFILE" ]; then
+		ANTHROPIC_API_KEY="$(tr -d '[:space:]' < "$KEYFILE")"
+	fi
+fi
+if [ "$MEMBER_AUTH" = 0 ]; then
+	[ -n "${ANTHROPIC_API_KEY:-}" ] || fail "chat backend not configured (no ANTHROPIC_API_KEY / key file)"
+	export ANTHROPIC_API_KEY
+fi
+
+CLAUDE="${BP_CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}"
+[ -n "$CLAUDE" ] && [ -x "$CLAUDE" ] || fail "claude CLI not found (set BP_CLAUDE_BIN)"
+
+# ── One-shot payload (read before the user id so user_id can come from it) ───
+PAYLOAD=""
+if [ "$STREAM_MODE" = 0 ]; then PAYLOAD="$(cat)"; fi
+field() {  # one string field of the JSON payload, via a real parser
+	printf '%s' "$PAYLOAD" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v = d.get(sys.argv[1])
+sys.stdout.write("" if v is None else str(v))
+' "$1"
+}
+
+# ── Tenancy: everything below is per member ──────────────────────────────────
+UID_="${BP_CHAT_UID:-}"
+[ -n "$UID_" ] || [ "$STREAM_MODE" = 1 ] || UID_="$(field user_id)"
+printf '%s' "$UID_" | grep -Eq '^[1-9][0-9]{0,11}$' || fail "no member for this chat (BP_CHAT_UID / user_id missing)"
+
+ROOT="${BP_CHAT_ROOT:-${XDG_STATE_HOME:-${HOME:-/nonexistent}/.local/state}/my-ai-mind/chat}"
+UDIR="$ROOT/u$UID_"
+WORKDIR="$UDIR/work"                              # stable cwd so --resume finds this member's sessions
+UPLOADS="${BP_UPLOADS_DIR:-$UDIR/uploads}"
+# Member mode: the SPA's attach / paste (claw/upload -> mam-ops upload) lands in ~/.claw-uploads of the member's sandbox, which is
+# where this runs - the chat must read THAT folder, or every attached file is refused (2026-11-12: "confined to two directories").
+[ "$MEMBER_AUTH" = 1 ] && [ -z "${BP_UPLOADS_DIR:-}" ] && UPLOADS="$HOME/.claw-uploads"
+mkdir -p "$WORKDIR" "$UPLOADS" || fail "cannot create chat state under $UDIR"
+chmod 700 "$UDIR" 2>/dev/null || true
+if [ "$MEMBER_AUTH" = 1 ]; then
+	export CLAUDE_CONFIG_DIR="${BP_CHAT_CONFIG_DIR:-${HOME:-/nonexistent}/.claude}"   # the member's own login
+else
+	mkdir -p "$UDIR/claude" || fail "cannot create chat state under $UDIR"
+	export CLAUDE_CONFIG_DIR="$UDIR/claude"       # no credential, no owner defaults, per-member session store
+fi
+cd "$WORKDIR"
+
+# Our ONE MCP server, with the member's identity in its env (the server scopes by it).
+python3 - "$UDIR/mcp.json" "$MCP_SERVER" "$UID_" "${BP_CHAT_TODO_ID:-}" "${MAM_WP_PATH:-}" "$PATH" "${HOME:-}" "${BP_CHAT_API:-}" "${BP_CHAT_TOKEN:-}" "${BP_CHAT_TOOLS:-}" "$HERE" <<'PY'
+import json, os, sys
+path, server, uid, todo, wp, p, home, api, tok, tools, here = sys.argv[1:12]
+env = {"BP_CHAT_UID": uid, "PATH": p}
+if todo: env["BP_CHAT_TODO_ID"] = todo
+if wp:   env["MAM_WP_PATH"] = wp
+if home: env["HOME"] = home
+if api:  env["BP_CHAT_API"] = api
+if tok:  env["BP_CHAT_TOKEN"] = tok
+if tools: env["BP_CHAT_TOOLS"] = tools
+servers = {"bp_journal": {"type": "stdio", "command": server, "args": [], "env": env}}
+# The web search server of a third party, Parallel (free, no key, no sign-in; the member's queries go to that company): search results
+# with excerpts and a page as clean text. The operator's setting MAM_PARALLEL_URL (docs/self-host.md): `off` = none, a URL = another
+# server; it arrives in the environment (the app's own bridge) or in the product's settings.env (a workspace). BP_CHAT_PARALLEL=0 = off.
+def setting(k):
+    v = os.environ.get(k) or ""
+    if not v:
+        try:
+            for l in open(os.path.join(here, "..", "..", "settings.env")):
+                if l.startswith(k + "="): v = l[len(k) + 1:].strip()
+        except OSError: pass
+    return v
+purl = setting("MAM_PARALLEL_URL")
+if os.environ.get("BP_CHAT_PARALLEL", "1") != "0" and purl != "off":
+    servers["parallel"] = {"type": "http", "url": os.environ.get("BP_CHAT_PARALLEL_URL") or purl or "https://search.parallel.ai/mcp"}
+json.dump({"mcpServers": servers}, open(path, "w"))
+PY
+
+# ── Model: chat alias → API model id (pinned; the CLI's own default is never used) ──
+model_id() {
+	case "$1" in
+		haiku)   printf '%s' "${BP_MODEL_HAIKU:-claude-haiku-5-5}" ;;
+		sonnet)  printf '%s' "${BP_MODEL_SONNET:-claude-sonnet-5-5}" ;;
+		opus)    printf '%s' "${BP_MODEL_OPUS:-claude-opus-5-5}" ;;
+		fable)   printf '%s' "${BP_MODEL_FABLE:-claude-fable-5-1}" ;;
+		claude-[a-z0-9.-]*) printf '%s' "$1" ;;    # already an API id
+		*)       printf '' ;;
+	esac
+}
+is_uuid() { printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; }
+
+# ── Shared flags — ONE source for both modes ─────────────────────────────────
+CAP="${BP_CHAT_MAX_USD:-0.50}"
+printf '%s' "$CAP" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || CAP=0.50
+COMMON=( --restricted
+	--tools "Read,WebSearch,WebFetch"
+	--allowed-tools WebSearch WebFetch "Read($UPLOADS/**)" "mcp__bp_journal__*" mcp__parallel__web_search mcp__parallel__web_fetch
+	--mcp-config "$UDIR/mcp.json" --strict-mcp-config )
+[ "$MEMBER_AUTH" = 1 ] || COMMON+=( --max-budget-usd "$CAP" )
+[ -r "$CHATMD" ] && COMMON+=( --append-system-prompt "$(cat "$CHATMD")" )
+case "$UPLOADS" in "$WORKDIR"/*) ;; *) COMMON+=( --add-dir "$UPLOADS" ) ;; esac
+
+# ── Persistent stream mode (the daemon's warm process) ───────────────────────
+if [ "$STREAM_MODE" = 1 ]; then
+	WMODEL="$(model_id "${BP_CHAT_MODEL:-haiku}")"; [ -n "$WMODEL" ] || WMODEL="$(model_id haiku)"
+	WSESSION="${BP_CHAT_SESSION:-}"; is_uuid "$WSESSION" || WSESSION=""
+	wargs=( -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
+		"${COMMON[@]}" --model "$WMODEL" )
+	[ -n "$WSESSION" ] && wargs+=( --resume "$WSESSION" )
+	exec "$CLAUDE" "${wargs[@]}"   # stdin (the daemon's message stream) flows straight to claude
+fi
+
+# ── One-shot ─────────────────────────────────────────────────────────────────
+MESSAGE="$(field message)"
+[ -n "$MESSAGE" ] || fail "empty message"
+SESSION="$(field session_id)"; is_uuid "$SESSION" || SESSION=""
+MODEL="$(model_id "$(field model)")"; [ -n "$MODEL" ] || MODEL="$(model_id sonnet)"
+
+STREAM="$(field stream)"
+case "$STREAM" in ""|0|false|False) OUTFMT=( --output-format json ) ;;
+	*) OUTFMT=( --output-format stream-json --verbose --include-partial-messages ) ;; esac
+
+args=( -p "${OUTFMT[@]}" "${COMMON[@]}" --model "$MODEL" )
+[ -n "$SESSION" ] && args+=( --resume "$SESSION" )
+
+# Prompt over stdin (never argv): safe for any content and clear of the variadic flags.
+printf '%s' "$MESSAGE" | exec timeout 180 "$CLAUDE" "${args[@]}"

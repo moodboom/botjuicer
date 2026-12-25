@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# mam-browser - headless Chromium in the member's sandbox (docs/design/tooling.md T1; registry tool `browser`, perm tool_browser).
+#   mam-browser --path                 print the chromium executable (Playwright/Puppeteer executablePath); exit 2 = not enabled
+#   mam-browser --check [url]          render url (default https://example.com) to a PNG under /tmp; prints "<file> <bytes>"
+#   mam-browser -- <chromium args>     run chromium headless with the container-safe flags prepended
+# The tool is on only in the browser image variant (MAM_TOOL_BROWSER=1 AND chromium present); the base image carries this script
+# so it can say "not enabled". --no-sandbox is deliberate: CapDrop ALL leaves chromium no userns/SUID sandbox, the CONTAINER is the boundary.
+set -euo pipefail
+off() { echo "browser tool not enabled (ask your admin for the tool_browser permission, then restart the sandbox)" >&2; exit 2; }
+bin=''; for c in chromium chromium-browser; do command -v "$c" >/dev/null 2>&1 && { bin="$(command -v "$c")"; break; }; done
+[ "${MAM_TOOL_BROWSER:-}" = 1 ] && [ -n "$bin" ] || off
+FLAGS=(--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage)
+case "${1:-}" in
+	--path) echo "$bin" ;;
+	--check)
+		url="${2:-https://example.com}"; out="$(mktemp /tmp/mam-browser-XXXXXX.png)"
+		timeout 60s "$bin" "${FLAGS[@]}" --hide-scrollbars --window-size=1280,800 --screenshot="$out" "$url" >/dev/null 2>&1 || true
+		[ -s "$out" ] || { echo "mam-browser: no screenshot of $url" >&2; exit 1; }
+		echo "$out $(stat -c %s "$out")" ;;
+	--) shift; exec "$bin" "${FLAGS[@]}" "$@" ;;
+	*) sed -n 2,5p "$0" | sed 's/^# \{0,1\}//' >&2; exit 64 ;;
+esac

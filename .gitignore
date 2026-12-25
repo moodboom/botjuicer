@@ -1,0 +1,24 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+.DS_Store
+__pycache__/
+data/
+
+# compose env with real values
+dev/app.env
+dev/.env
+
+# deploy/compose secrets (rendered or hand-made on the host, never committed)
+deploy/compose/app.env
+deploy/compose/litestream.env
+deploy/compose/certs/
+deploy/compose/relay-ssh/   # a relay key of the install's mail gateway (a module's backend); made on the host, never committed
+
+# an install's own files: its private overlay, what the app writes into the project, working files
+site/
+links/
+upload/
+.mam/

@@ -1,0 +1,164 @@
+#!/usr/bin/env node
+// mam-calendar - the member's calendar: tasks (with a date) and events (a task with times, or all day), read and written
+// (docs/design/calendar.md "Claude"; skill `calendar`). No tool permission: every member has it. Something that RUNS by itself is a job: mam-schedule.
+//   mam-calendar list [--from D] [--to D] [--project PATH] [--todo ID] [--json]      (default: today and the 29 days after; today is printed first)
+//   mam-calendar task "<title>" [--date D]                                            (default today)
+//   mam-calendar event "<title>" --date D [--start HH:MM [--end HH:MM]] [--until-day D] [--every day|weekday|week|month|year [--interval N] [--until D]]
+//   mam-calendar change ID [--title T] [--date D] [--start HH:MM] [--end HH:MM] [--all-day] [--until-day D] [--every ... [--interval N] [--until D]] [--no-repeat] [--task] [--event] [--carry | --no-carry] [--move-files]
+//   mam-calendar rm ID                                                                (takes the task off the calendar: it is a task with no date again)
+//   mam-calendar --status                                                             (is it available; the member's today)
+// D = YYYY-MM-DD, or today, tomorrow, yesterday, +N / -N days: worked out by the app in the member's own time zone (not this machine's clock).
+// --carry / --no-carry: carry forward on / off (a task with a day only: it then stays on today's list every day until done; list marks the
+// carried ones with an arrow and their own day). The six states are in the answer of every write (state).
+// A change touches ONLY the fields named. Every write prints the stored item as the app read it back.
+// Exit codes: 0 ok, 1 refused or failed (the reason is printed), 2 not available in this sandbox (no env) or bad usage.
+// Talks to $MAM_CALENDAR_URL with the bearer $MAM_CALENDAR_CREDENTIAL for member $MAM_CALENDAR_UID (set when the sandbox is created).
+
+const URL_ = (process.env.MAM_CALENDAR_URL || '').replace(/\/+$/, '');
+const CRED = process.env.MAM_CALENDAR_CREDENTIAL || '';
+const UID = Number(process.env.MAM_CALENDAR_UID) || 0;
+const USAGE = `usage: mam-calendar list [--from D] [--to D] [--project PATH] [--todo ID] [--json]
+       mam-calendar task "<title>" [--date D]
+       mam-calendar event "<title>" --date D [--start HH:MM [--end HH:MM]] [--until-day D] [--every day|weekday|week|month|year [--interval N] [--until D]]
+       mam-calendar change ID [--title T] [--date D] [--start HH:MM] [--end HH:MM] [--all-day] [--until-day D] [--every ... [--interval N] [--until D]] [--no-repeat] [--task] [--event] [--carry | --no-carry] [--move-files]
+       mam-calendar rm ID
+       mam-calendar --status
+  D = YYYY-MM-DD, today, tomorrow, yesterday, +N or -N days (the member's own day). Add --json to any command for the app's answer as JSON.`;
+let json = false;
+const die = (code, msg, extra = {}) => { if (json) console.log(JSON.stringify({ ok: false, error: msg, ...extra })); console.error(`mam-calendar: ${msg}`); process.exit(code); };
+
+const VALUE = { '--from': 'from', '--to': 'to', '--project': 'project', '--todo': 'todo', '--date': 'date', '--start': 'start', '--end': 'end', '--title': 'title',
+  '--until-day': 'end_date', '--every': 'every', '--interval': 'every_n', '--until': 'until' };
+const a = process.argv.slice(2);
+const f = {}; // field name -> value, only what was named
+const flags = { moveFiles: false, status: false, allDay: false, noRepeat: false, task: false, event: false, carry: false, noCarry: false };
+const pos = [];
+while (a.length) {
+  const x = a.shift();
+  if (x === '--json') json = true;
+  else if (x === '--status') flags.status = true;
+  else if (x === '--move-files') flags.moveFiles = true;
+  else if (x === '--all-day') flags.allDay = true;
+  else if (x === '--no-repeat') flags.noRepeat = true;
+  else if (x === '--task') flags.task = true;
+  else if (x === '--event') flags.event = true;
+  else if (x === '--carry') flags.carry = true;
+  else if (x === '--no-carry') flags.noCarry = true;
+  else if (x === '-h' || x === '--help') { console.log(USAGE); process.exit(0); }
+  else if (Object.hasOwn(VALUE, x)) { if (!a.length) die(2, `${x} needs a value\n${USAGE}`); f[VALUE[x]] = String(a.shift()); }
+  else if (x.startsWith('-') && x.length > 1 && !/^-\d+$/.test(x)) die(2, `unknown option ${x}\n${USAGE}`);
+  else pos.push(x);
+}
+const clear = (v) => (v === 'none' || v === '' ? '' : v); // --until-day none / --until none clears it
+
+if (!URL_ || !CRED || !UID) {
+  if (flags.status && json) console.log(JSON.stringify({ ok: true, enabled: false }));
+  else if (flags.status) console.log('calendar: not available in this sandbox (no MAM_CALENDAR_URL / MAM_CALENDAR_CREDENTIAL / MAM_CALENDAR_UID)');
+  die(2, 'not available in this sandbox: it needs a restart to get the calendar (ask your admin if it still fails)', { enabled: false });
+}
+
+async function call(method, path, body) {
+  try {
+    const r = await fetch(URL_ + `/${UID}${path}`, { method, headers: { authorization: `Bearer ${CRED}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) });
+    const jbody = await r.json().catch(() => ({}));
+    if (Array.isArray(jbody.warnings)) for (const w of jbody.warnings) console.error(`mam-calendar: ${w}`); // what a move of folders reported (Claude's memory that stayed behind ...)
+    return { status: r.status, body: jbody };
+  } catch (e) { return { status: 0, body: { message: `cannot reach the app (${e.cause?.code || e.message})` } }; }
+}
+const ok = (r) => r.status >= 200 && r.status < 300 && r.body?.ok !== false;
+const fail = (r) => die(1, r.body?.message || r.body?.error || `the app answered ${r.status}`, { status: r.status, code: r.body?.code });
+
+// the stored item, as read back
+function show(item, verb) {
+  const w = item.when;
+  console.log(`${verb} #${item.id} ${item.title}`);
+  if (!w) { console.log('  no date: a task with no date'); return; }
+  const span = w.end_date ? `${w.date} .. ${w.end_date}` : w.date;
+  console.log(`  ${w.kind}: ${w.text}  (${span}${w.start ? ` ${w.start}-${w.end}` : w.kind === 'event' ? ' all day' : ''})`);
+  if (w.carry) console.log('  carries forward: it stays on today\'s list every day until it is done');
+  if (w.rule) console.log(`  repeats: ${w.rule}${w.next ? `, next ${w.next}` : ''}  (one event, shown on every day of its rule)`);
+  if (item.state) console.log(`  state: ${item.state.replace('_', ' ')}`);
+}
+const needId = (s) => { if (!/^[1-9]\d*$/.test(String(s ?? ''))) die(2, `the task id is a number (mam-calendar list shows it)\n${USAGE}`); return Number(s); };
+const body = (o) => { const b = {}; for (const [k, v] of Object.entries(o)) if (v !== undefined) b[k] = v; return b; };
+// the named fields as the app's body: --interval as a number, --until-day / --until clearable
+function fields() {
+  const b = body({ date: f.date, start: f.start, end: f.end, every: f.every, end_date: f.end_date === undefined ? undefined : clear(f.end_date), until: f.until === undefined ? undefined : clear(f.until) });
+  if (f.every_n !== undefined) { const n = Number(f.every_n); if (!Number.isInteger(n)) die(2, '--interval must be a whole number'); b.every_n = n; }
+  if (flags.allDay) b.all_day = true;
+  if (flags.noRepeat) b.no_repeat = true;
+  return b;
+}
+
+const cmd = pos.shift();
+if (flags.status) {
+  const r = await call('GET', '/status');
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else console.log(`calendar: available; today is ${r.body.today} for you${r.body.schedule ? '; scheduled job runs are listed too' : ''}`);
+} else if (cmd === 'list') {
+  if (pos.length) die(2, USAGE);
+  const q = new URLSearchParams(body({ from: f.from, to: f.to, project: f.project, todo: f.todo }));
+  const r = await call('GET', `/items${q.size ? `?${q}` : ''}`);
+  if (!ok(r)) fail(r);
+  if (json) { console.log(JSON.stringify(r.body)); process.exit(0); }
+  console.log(`today ${r.body.today}`);
+  let n = 0;
+  for (const d of Object.keys(r.body.days).sort()) {
+    const day = r.body.days[d];
+    for (const i of day.items) {
+      const t = i.kind === 'task' ? 'task' : i.start ? `${i.start}-${i.end}` : 'all day';
+      console.log(`${d}  ${t.padEnd(11)} ${i.repeat ? '↻' : ' '} ${i.kind === 'task' && i.done ? '[x]' : '   '} #${i.id}  ${i.title}${i.end_date ? `  (to ${i.end_date})` : ''}`);
+      n++;
+    }
+    for (const j of day.jobs || []) { console.log(`${d}  ${j.at.padEnd(11)}       job ${j.name}${j.n > 1 ? ` x${j.n}` : ''}${j.status ? ` (${j.status})` : ' (coming)'}`); n++; }
+  }
+  for (const i of r.body.carried || []) {
+    console.log(`${r.body.today}  task        \u2192 ${i.done ? '[x]' : '   '} #${i.id}  ${i.title}  (carried from ${i.date})`);
+    n++;
+  }
+  if (!n) console.log('nothing on the calendar in this range');
+  if (r.body.unfinished) console.log(`${r.body.unfinished} task${r.body.unfinished === 1 ? '' : 's'} not done before today`);
+} else if (cmd === 'task') {
+  const title = pos.shift();
+  if (!title || pos.length) die(2, USAGE);
+  const r = await call('POST', '/task', { title, date: f.date || 'today' });
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else show(r.body.item, 'added');
+} else if (cmd === 'event') {
+  const title = pos.shift();
+  if (!title || pos.length) die(2, USAGE);
+  if (!f.date) die(2, `an event needs --date\n${USAGE}`);
+  const r = await call('POST', '/event', { title, ...fields() });
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else show(r.body.item, 'added');
+} else if (cmd === 'change') {
+  const id = needId(pos.shift());
+  if (pos.length) die(2, USAGE);
+  if (flags.task && flags.event) die(2, 'give --task or --event, not both');
+  if (flags.carry && flags.noCarry) die(2, 'give --carry or --no-carry, not both');
+  const b = fields();
+  if (f.title !== undefined) b.title = f.title;
+  if (flags.task) b.kind = 'task';
+  if (flags.event) b.kind = 'event';
+  if (flags.carry) b.carry = true;
+  if (flags.noCarry) b.carry = false;
+  if (!Object.keys(b).length) die(2, `nothing to change: name a field\n${USAGE}`);
+  // a new title that renames folders (the task has or holds one) is refused unless --move-files (2026-12-22), as in mam-task change; one line first when it closes THIS session
+  let r = await call('PATCH', `/todos/${id}`, b);
+  if (!ok(r) && r.body?.code === 'bp_move_files') {
+    const fl = r.body.folders || [];
+    if (!flags.moveFiles) die(1, `${r.body.message} Renaming it closes the sessions working in ${fl.map((x) => x.from).join(', ')} and renames the folders to ${fl.map((x) => x.to).join(', ')}. Run it again with --move-files to do that.`, { code: 'bp_move_files', folders: fl });
+    const cwd = `${process.cwd()}/`, root = `${(process.env.HOME || '') }/projects/`;
+    const mine = cwd.startsWith(root) ? fl.find((x) => `${cwd.slice(root.length)}`.startsWith(`${x.from}/`)) : null;
+    if (mine) console.error(`mam-calendar: this session runs in ${mine.from}: it is closed by this and started again in ${mine.to} (the open page does it; else open the project again).`);
+    r = await call('PATCH', `/todos/${id}`, { ...b, move_files: true });
+  }
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else show(r.body.item, 'changed');
+} else if (cmd === 'rm') {
+  const id = needId(pos.shift());
+  if (pos.length) die(2, USAGE);
+  const r = await call('DELETE', `/todos/${id}/when`);
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else console.log(`removed #${r.body.item.id} ${r.body.item.title} from the calendar: it is a task with no date again (the task itself is kept)`);
+} else die(2, cmd ? `unknown command ${cmd}\n${USAGE}` : USAGE);

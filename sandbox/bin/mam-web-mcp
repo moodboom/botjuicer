@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# mam-web-mcp - the MCP server behind the browser_* tools of a Claude Code session (pack `webmcp`, docs/design/tooling.md): Microsoft's
+# Playwright MCP on stdio, driving the sandbox's headless Chromium (`mam-browser --path`). Claude Code starts it per session; nobody
+# runs it by hand. `mam-web-mcp --check` says whether it can run (exit 2 = the browser tool or the pack is not there yet).
+#   - a browser of its own per session, profile in memory (--isolated): no cookies or logins carry from one session to the next
+#   - the browser is closed after 10 idle minutes and started again on the next call (a Chromium holds a few hundred MB)
+#   - page text, screenshots and PDFs land in the project's .mam/tmp/web (git-excluded), capped at 50 MB; outside a project: ~/.cache/mam/web
+#   - file:// and files outside the session's folder stay refused (the server's default)
+# --no-sandbox is deliberate, as in mam-browser: the CONTAINER is the boundary.
+set -euo pipefail
+cli="$HOME/.local/share/mam/webmcp/node_modules/@playwright/mcp/cli.js"
+bin="$(mam-browser --path 2>/dev/null)" || { echo "mam-web-mcp: the browser tool is not enabled (ask your admin for the tool_browser permission, then restart the sandbox)" >&2; exit 2; }
+[ -f "$cli" ] || { echo "mam-web-mcp: the web browsing pack is not installed yet (see: mam-tools)" >&2; exit 2; }
+[ "${1:-}" = --check ] && { echo "ok: $bin, $(node "$cli" --version 2>/dev/null | head -1)"; exit 0; }
+top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$top" ] && [ -w "$top" ]; then out="$top/.mam/tmp/web"; else out="$HOME/.cache/mam/web"; fi
+mkdir -p "$out"
+# keep the working files out of the project's history, as the app does for .mam/ (a clone the app has not visited yet has no such line)
+[ -n "$top" ] && [ -d "$top/.git/info" ] && ! grep -qxF '.mam/' "$top/.git/info/exclude" 2>/dev/null && printf '.mam/\n' >> "$top/.git/info/exclude"
+exec node "$cli" --browser chrome --executable-path "$bin" --headless --no-sandbox --isolated --caps pdf \
+	--viewport-size 1280x800 --idle-timeout 600000 --output-dir "$out" --output-max-size 52428800 "$@"

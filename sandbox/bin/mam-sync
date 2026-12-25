@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# mam-sync [message] — sync the current project's repo from inside a member's sandbox.
+#
+# The product's own sync-and-push command: the checkpoint skill ends with it,
+# and the old steps scripts name it as what carries a failed push.
+# Its contract (2026-10-21):
+#   - BARE `mam-sync` (the journal's sync button, the checkpoint skill's last step)
+#     is JOURNAL-SAFE: it commits ONLY what the caller already staged - nothing
+#     else is swept in, and no file (a ToDo.md included) is treated specially;
+#     every other modified file is listed and left in the working tree. Then
+#     `pull --rebase --autostash` and push. (Upstream's motive: a bare sync once
+#     committed and pushed another agent's 23 half-finished files.)
+#   - `mam-sync "<message>"` is the FULL repo sync: commits every TRACKED change
+#     (`commit -a`; stage new files first), pull --rebase (no autostash), push.
+#   - a rebase conflict is aborted and reported, never left half-done for the
+#     next command to trip over.
+#   - in a SECOND SEAT's clone (.mam/seat = 2) both forms stop after the commit: nothing is pulled or pushed.
+# Identity: the sandbox's own git config (set at provisioning from the member's
+# profile; GIT_AUTHOR_NAME/EMAIL env override as git itself allows). Exit 1 on a
+# failed commit, pull or push so the calling skill can say so.
+set -uo pipefail
+# A flag is never a commit message: `mam-sync --help` once committed AND pushed a
+# commit titled "--help" (2026-11-10). -h/--help prints usage; any other leading-dash
+# argument is refused before anything is touched. `mam-sync -- "-msg"` is the escape
+# hatch for a message that really starts with a dash.
+usage() { echo 'usage: mam-sync              journal-safe: commit the staged files only, pull --rebase, push
+       mam-sync "<message>"  full sync: commit every tracked change, pull --rebase, push
+       mam-sync -- "<message>"  same, for a message that starts with a dash'; }
+case "${1:-}" in
+	-h|--help) usage; exit 0 ;;
+	--) shift ;;
+	-*) echo "mam-sync: \"$1\" looks like a flag, not a commit message - nothing committed" >&2; usage >&2; exit 2 ;;
+esac
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "mam-sync: not inside a git repo" >&2; exit 1; }
+cd "$root" || exit 1
+full=0; [ -n "${1:-}" ] && [ -n "$(printf '%s' "$1" | tr -d '[:space:]')" ] && full=1
+msg="${1:-sync from journal $(date -u +'%Y-%m-%d %H:%M')}"
+
+if [ "$full" = 1 ]; then
+	if git diff --quiet && git diff --cached --quiet; then
+		echo "mam-sync: nothing to commit"
+	elif ! git commit -q -a -m "$msg"; then
+		echo "mam-sync: commit failed (no git identity? set user.name/user.email in git config)" >&2
+		exit 1
+	else
+		echo "mam-sync: committed \"$msg\""
+	fi
+else
+	# Journal-safe: already-staged files only.
+	staged="$(git diff --cached --name-only)"
+	if [ -n "$staged" ]; then
+		if ! git commit -q -m "$msg"; then
+			echo "mam-sync: commit failed (no git identity? set user.name/user.email in git config)" >&2
+			exit 1
+		fi
+		echo "mam-sync (journal-safe): committed $(printf '%s\n' "$staged" | wc -l) staged file(s): $(printf '%s' "$staged" | tr '\n' ' ')"
+	else
+		echo "mam-sync (journal-safe): nothing staged - nothing to commit"
+	fi
+	left="$(git diff --name-only)"
+	if [ -n "$left" ]; then
+		echo "mam-sync (journal-safe): $(printf '%s\n' "$left" | wc -l) modified file(s) LEFT UNCOMMITTED (mam-sync \"<message>\" commits all): $(printf '%s\n' "$left" | head -8 | tr '\n' ' ')"
+	fi
+fi
+
+# The second seat (2026-12-08): its clone keeps ALL its work as local commits and nothing leaves or enters it by itself - no
+# pull, no rebase, no push. The member merges it when they choose (the page shows "Merge needed"). Exit 0: the commit above is the sync.
+if [ -f .mam/seat ] && [ "$(tr -d '[:space:]' < .mam/seat)" = 2 ]; then   # no file = a single seat; an unguarded `< file` prints the shell's own error
+	echo "mam-sync: seat 2 keeps its work local - committed, not pulled or pushed (the member merges it)"
+	exit 0
+fi
+if ! git remote get-url origin >/dev/null 2>&1; then
+	echo "mam-sync: no origin remote - committed locally only"
+	exit 0
+fi
+pullopts=(--rebase); [ "$full" = 1 ] || pullopts+=(--autostash)
+if ! timeout 30 git pull -q "${pullopts[@]}"; then
+	git rebase --abort >/dev/null 2>&1 || true
+	echo "mam-sync: pull --rebase failed (conflict or offline) - rebase aborted, nothing pushed; resolve and rerun" >&2
+	exit 1
+fi
+if ! timeout 30 git push -q origin HEAD; then
+	echo "mam-sync: push failed (offline?) - commits are local; rerun when connected" >&2
+	exit 1
+fi
+echo "mam-sync: pushed"

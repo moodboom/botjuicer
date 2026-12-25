@@ -1,0 +1,5 @@
+/* The billing module's own styles (the wizard's card page); loaded with its page part, after the app's sheet. */
+.bp-wiz-legal { margin-top: 14px; font-size: 13px; }
+.bp-wiz-legal a { color: var(--ink-dim); }
+.bp-wiz-billing .bp-ask-btn { margin: 8px 2px; }
+.bp-wiz-payerr { margin: 0 2px 12px; }

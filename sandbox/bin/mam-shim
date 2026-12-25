@@ -1,0 +1,10 @@
+#!/bin/sh
+# mam-shim - every product tool in /usr/local/bin (claw-attach, claw-attention, mam-chatd.mjs, mam-sync, mam-tools, mam-browser,
+# mam-mail, mam-transcribe, mam-schedule, mam-calendar, mam-task, mam-amazon, mam-connect, mam-model, mam-refresh-home, sandbox-entry) is a symlink to this file. It runs the tool from the LIVE product store when one is
+# published (/opt/mam/claude/product/current, flipped by the app: server/lib/productStore.js), else the copy baked into this image
+# (/opt/mam/image). Resolved on every call, so an app roll reaches a running sandbox with no restart. A `disabled` file in the store
+# (cli.js `product disable`) sends everything back to the image copy.
+n="${0##*/}"; S=/opt/mam/claude/product
+p="$S/current/bin/$n"
+if [ -e "$S/disabled" ] || [ ! -x "$p" ]; then p="/opt/mam/image/bin/$n"; fi
+exec "$p" "$@"

@@ -1,0 +1,7 @@
+# Known test fixtures, not credentials (fingerprint = path:rule:line of a scan of the tree root).
+# a UUID used as the key of a fake chat session in a fixture list
+test/routes/minds.test.js:generic-api-key:69
+# the fake key shape the firecrawl test double accepts (fc- plus hex digits in order)
+test/routes/firecrawl.test.js:generic-api-key:12
+# the sample nonce of RFC 6455 section 1.3 in a hand-written WebSocket upgrade
+test/routes/index.test.js:generic-api-key:56

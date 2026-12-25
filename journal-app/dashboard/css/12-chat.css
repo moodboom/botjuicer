@@ -1,0 +1,41 @@
+/* ---- chat: the log, a message and its rendered markdown, the input and its key bar ---- */
+.chatlog { display: flex; flex-direction: column; gap: 8px; max-height: 50vh; overflow: auto; }
+.msg { padding: 7px 10px; border-radius: 8px; max-width: 80%; white-space: pre-wrap; word-wrap: break-word; }
+.msg-sched { align-self: flex-end; margin-bottom: -4px; color: var(--ink-dim); font-size: 11px; line-height: 1.2; }
+.msg.user { align-self: flex-end; background: var(--accent-dim); }
+.msg.assistant { align-self: flex-start; background: var(--panel-2); position: relative; padding-right: 46px; }
+.msg.pending { opacity: .6; font-style: italic; }
+.msg.user.queued { opacity: .55; outline: 1px dashed var(--ink-dim); outline-offset: -1px; } /* sent while a reply was still on its way: waits its turn (app.js QUEUE) */
+.msg-doing { margin-top: 6px; font-size: 12px; font-style: italic; color: var(--ink-dim); } /* a running tool call, under the reply so far */
+.msg.user.queued::after { content: 'queued'; display: block; margin-top: 4px; font-size: 11px; text-align: right; color: var(--ink-dim); }
+/* per-answer "copy to todo body" controls, stacked at the answer's bottom-right */
+.msg-actions { position: absolute; right: 5px; bottom: 5px; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+.msg-act { font: 600 10px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 3px 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink-dim); border-radius: 5px; cursor: pointer; opacity: .5; }
+.msg-act.plus { font-size: 14px; padding: 1px 7px; }
+.msg-act.clip { font-size: 13px; padding: 1px 5px; }
+.msg-act:hover { opacity: 1; color: var(--ink); border-color: var(--accent); }
+.msg-body { white-space: pre-wrap; word-wrap: break-word; }
+.msg-body p:last-child { margin-bottom: 0; }
+.msg li, .msg-body li { margin: .15em 0; }
+.msg h1, .msg h2, .msg h3, .msg-body h1, .msg-body h2, .msg-body h3 { margin: .4em 0 .3em; line-height: 1.25; }
+.msg h1, .msg-body h1 { font-size: 1.25em; }
+.msg h2, .msg-body h2 { font-size: 1.15em; }
+.msg h3, .msg-body h3 { font-size: 1.05em; }
+.msg h4, .msg h5, .msg h6, .msg-body h4, .msg-body h5, .msg-body h6 { margin: .4em 0 .3em; font-size: 1em; }
+.msg hr, .msg-body hr { border: 0; border-top: 1px solid var(--line); margin: .6em 0; }
+.chat-img { display: block; max-width: 100%; max-height: 360px; border-radius: 6px; margin: 6px 0; cursor: pointer; }
+.chat-links { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.chat-link-btn { font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 3px 8px; border: 1px solid var(--accent); border-radius: 12px; color: var(--accent); background: transparent; text-decoration: none; white-space: nowrap; }
+.chat-login-hint { font-size: 12px; color: var(--ink-dim); }
+.chat-link-btn:hover { background: var(--accent-dim); }
+.chat-input textarea { min-height: 44px; }
+.chat-mic.rec { background: #b3261e; border-color: #b3261e; color: #fff; animation: bp-mic-pulse 1s ease-in-out infinite; }
+.chat-mic.busy { opacity: .7; }
+.td-split[data-max] > .td-solo-keys.chat-keys { display: flex; } /* beats the maximize rule that hides every non-pane child of the split */
+.chat-keys .td-max-btn { margin-left: 0; } /* the model picker (margin-left: auto) leads the right-hand group; ⤢ ends it */
+#bp-app.bp-max .chat-keys { padding-bottom: calc(4px + env(safe-area-inset-bottom)); }
+/* chat variant of the key bar: sits under the chat input, no panel chrome.
+   Generous bottom pad (+ safe-area inset) keeps the prev/next/esc buttons off
+   the on-screen keyboard's edge — without it, near-misses toggle the keyboard. */
+.chat-keys { background: transparent; border-top: none; padding: 4px 0 calc(16px + env(safe-area-inset-bottom)); align-items: center; }
+.bp-head .chat-model { margin-left: 0; } /* in the todo head slot it sits beside the title, not pushed right */

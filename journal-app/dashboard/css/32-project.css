@@ -1,0 +1,100 @@
+/* ---- projects: the manage-projects tree, the New project dialog, project settings (computers, sources, email, models) ---- */
+/* manage-projects tree */
+.pm-tree { display: flex; flex-direction: column; gap: 1px; }
+.pm-children { display: flex; flex-direction: column; gap: 1px; }
+.pm-node { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px; }
+.pm-node:hover { background: var(--panel-2); }
+.pm-ico { flex: 0 0 auto; }
+.pm-caret { flex: 0 0 auto; width: 16px; text-align: center; background: transparent; border: 0; color: var(--ink-dim); cursor: pointer; padding: 0; font-size: 10px; line-height: 1; }
+.pm-caret:hover { color: var(--ink); }
+.pm-caret-spacer { flex: 0 0 auto; width: 16px; }
+.pm-folder { cursor: pointer; }
+.pm-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-sub { flex: 0 1 auto; min-width: 0; font-size: 11px; color: var(--ink-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-link { cursor: pointer; }
+.pm-link:hover { text-decoration: underline; }
+.pm-group .pm-name { font-weight: 600; }
+.pm-project.archived .pm-name { color: var(--ink-dim) !important; font-style: italic; }
+.pm-acts { flex: 0 0 auto; display: flex; gap: 4px; opacity: .6; }
+.pm-node:hover .pm-acts { opacity: 1; }
+.pm-act { font: 600 10px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 3px 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink-dim); border-radius: 5px; cursor: pointer; text-decoration: none; }
+.pm-act:hover { color: var(--ink); border-color: var(--accent); }
+.pm-act.danger:hover { border-color: var(--bad); color: var(--bad); }
+.pm-act:disabled { opacity: .4; cursor: default; }
+/* projects + new todo */
+.bp-proj-warn { color: var(--ink-dim); font-size: 12px; padding: 4px 2px; }
+.bp-ps-folder { margin-top: -6px; font-size: 11px; color: var(--ink-dim); overflow-wrap: anywhere; }
+.bp-ctx-depth { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 12px; color: var(--ink-dim); }
+.bp-proj-settings label.bp-ctx-depth { white-space: normal; flex-wrap: wrap; min-width: 0; } /* a long tick-box label wraps: the settings dialog never scrolls sideways */
+.bp-ctx-depth-n { width: 4em; background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 7px; padding: 3px 6px; font: 12px/1.45 ui-monospace, monospace; }
+.bp-ctx-depth-eg { font-family: ui-monospace, monospace; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-ctx-remote { width: 100%; box-sizing: border-box; background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; font: 12px/1.45 ui-monospace, monospace; }
+.bp-mail { display: flex; flex-direction: column; gap: 6px; }
+.bp-mail .bp-seat-line { margin-bottom: 0; }
+.bp-fc-err { color: var(--bad); }
+.bp-mail-more { font-size: 12px; color: var(--ink-dim); }
+.bp-mail-row { display: flex; gap: 6px; }
+/* New-project dialog, Files tree, GitHub-not-added section (2026-11-11) */
+.bp-newproj { max-width: 520px; overflow-y: auto; }
+.bp-np-field { display: flex; flex-direction: column; gap: 4px; }
+.bp-np-lab { color: var(--ink-dim); font-size: 12px; font-weight: 600; }
+.bp-np-where { align-self: stretch; text-align: left; font-weight: 400; overflow-wrap: anywhere; } /* the parent task chosen by title (2026-12-22) */
+.bp-np-helper, .bp-np-key { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.bp-np-helper[hidden], .bp-np-key[hidden] { display: none; }
+.bp-np-key { padding: 8px; background: var(--panel); }
+.bp-np-note { color: var(--ink-dim); font-size: 12px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; min-width: 0; } /* a note wraps inside its dialog, never widens it (the clone dialog scrolled sideways) */
+.bp-np-test, .bp-np-keyrow { display: flex; align-items: center; gap: 8px; }
+.bp-np-keyrow .bp-ask-input { flex: 1 1 auto; min-width: 0; font-size: 12px; }
+.bp-np-testout { font-size: 13px; min-width: 0; overflow-wrap: anywhere; color: var(--ink-dim); }
+.bp-np-testout.ok { color: var(--ok); }
+.bp-np-testout.bad { color: var(--bad); }
+.pm-gh { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 8px; }
+.pm-gh-head { background: none; border: 0; color: var(--ink-dim); font-size: 13px; font-weight: 600; cursor: pointer; padding: 4px 6px; width: auto; text-align: left; }
+.pm-gh-head:hover { color: var(--ink); }
+/* Connect a computer (project settings > Computers, and its one-dialog wizard) */
+.bp-pc-list { display: flex; flex-direction: column; gap: 4px; }
+.bp-pc-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.bp-pc-use { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; color: var(--ink); cursor: pointer; }
+.bp-pc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; }
+.bp-pc-state { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-dim); font-size: 12px; white-space: nowrap; }
+.bp-pc-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-dim); opacity: .6; }
+.bp-pc-state.on { color: var(--ok); }
+.bp-pc-state.on .bp-pc-dot { background: var(--ok); opacity: 1; }
+.bp-pc-systems { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: -2px 0 4px 26px; font-size: 12px; }
+.bp-pc-system { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-dim); white-space: nowrap; }
+.bp-pc-system.on { color: var(--ok); }
+.bp-pc-system.on .bp-pc-dot { background: var(--ok); opacity: 1; }
+/* a scheduled job's second line under its row (project settings, SCHEDULE) */
+.bp-pc-add { align-self: flex-start; margin-top: 4px; }
+.bp-pc-sys { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.bp-pc-sys .bp-ask-btn.on { border-color: var(--accent); color: var(--accent); }
+.bp-pc-linerow { display: flex; align-items: stretch; gap: 8px; }
+.bp-pc-line { flex: 1 1 auto; min-width: 0; padding: 8px 10px; background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 7px; font: 12px/1.45 ui-monospace, monospace; white-space: normal; word-break: break-all; font-weight: 400; user-select: all; }
+.bp-pc-wait { display: flex; align-items: center; gap: 8px; }
+.bp-pc-dl { display: inline-flex; align-items: center; text-decoration: none; font: inherit; font-weight: 600; color: inherit; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }
+.bp-pc-dl:hover { border-color: var(--accent); }
+.bp-pc-other { margin-top: 8px; color: var(--ink-dim); font-size: 12.5px; }
+.bp-pc-paste { display: inline-block; margin: 8px 2px 0; font-size: 13px; color: var(--ink-dim); }
+/* project settings, REPOSITORY (2026-12-05): the notes and a git error wrap inside the modal; the GitHub picker takes the row */
+.bp-proj-settings .bp-np-note, .bp-proj-settings .bp-np-testout, .bp-proj-settings .bp-np-lab { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+.bp-proj-settings .bp-np-test { flex-wrap: wrap; margin: 2px 0; }
+.bp-proj-settings .bp-ps-gh[hidden] { display: none; }
+.bp-ps-ghsel { flex: 1 1 220px; min-width: 0; }
+/* project settings, CODE SOURCES (2026-12-05) */
+.bp-src-list { display: flex; flex-direction: column; gap: 4px; }
+.bp-src-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 4px 2px; }
+.bp-src-name { font-weight: 600; color: var(--ink); flex: 0 0 auto; }
+.bp-src-url { flex: 1 1 auto; min-width: 0; color: var(--ink-dim); font: 12px/1.4 ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-src-url.bp-src-err { white-space: normal; color: var(--bad); }  /* a failed copy: git's reason in full */
+.bp-src-top { display: flex; gap: 8px; }
+.bp-src-top .bp-ctx-remote { flex: 1 1 auto; min-width: 0; }
+.bp-src-top .bp-src-nm { flex: 0 0 130px; }
+.bp-proj-settings .bp-src-form { margin-bottom: 4px; }
+.bp-pc-what { color: var(--ink-dim); font-size: 12px; white-space: normal; flex: 1 1 auto; min-width: 0; }
+.bp-pc-name { flex: 0 0 auto; }
+.bp-pc-what { line-height: 1.3; }
+/* Connect a model (docs/design/connect-model.md): page 1 picks, same visual language as the computers */
+.bp-mdl-where { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.bp-mdl-pick { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; min-width: 0; }
+.bp-mdl-body { display: flex; flex-direction: column; gap: 10px; }
+.bp-mdl-body .bp-pc-other { margin-bottom: 6px; }

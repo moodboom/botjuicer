@@ -1,0 +1,69 @@
+#!/usr/bin/env node
+// mam-transcribe - transcribe (or translate to English) an audio / video file through the app's transcription service (docs/design/tooling.md
+// "Media transcription"; skill `transcribe`). No permission: on for every member wherever the deploy has a transcription backend.
+//   mam-transcribe [--language <code>|auto] [--translate] [-o <file>] [--json] <media file>   transcript to stdout (or -o), language/duration note to stderr
+//   mam-transcribe --status                                                                   is it available here, and today's minutes used / budget
+// --language: ISO 639-1 code of the spoken language (default auto-detect). --translate: whisper's own speech-to-ENGLISH (for any other target
+// language transcribe, then translate the text yourself). --json: one JSON line {ok, language, text, duration} instead of the text.
+// Exit codes: 0 done, 1 refused or failed (the server's reason is printed), 2 not available in this sandbox (no env) or bad usage.
+// Talks to $MAM_MEDIA_URL with the bearer $MAM_MEDIA_CREDENTIAL for member $MAM_MEDIA_UID (all three are set at sandbox start when the deploy has a service).
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
+
+const URL_ = (process.env.MAM_MEDIA_URL || '').replace(/\/+$/, '');
+const CRED = process.env.MAM_MEDIA_CREDENTIAL || '';
+const UID = Number(process.env.MAM_MEDIA_UID) || 0;
+const USAGE = 'usage: mam-transcribe [--language <code>|auto] [--translate] [-o <file>] [--json] <audio or video file> | --status';
+let json = false;
+const die = (code, msg, extra = {}) => { if (json) console.log(JSON.stringify({ ok: false, error: msg, ...extra })); console.error(`mam-transcribe: ${msg}`); process.exit(code); };
+const off = () => die(2, 'not available in this sandbox yet: it needs a sandbox restart, or this deploy has no transcription service', { enabled: false });
+
+const a = process.argv.slice(2);
+let language = 'auto', translate = false, status = false, outFile = '', file = '';
+while (a.length) {
+  const x = a.shift();
+  if (x === '--language' || x === '-l') language = String(a.shift() ?? '');
+  else if (x === '--translate') translate = true;
+  else if (x === '-o' || x === '--output') outFile = String(a.shift() ?? '');
+  else if (x === '--json') json = true;
+  else if (x === '--status') status = true;
+  else if (x === '-h' || x === '--help') { console.log(USAGE); process.exit(0); }
+  else if (x === '--') file = a.splice(0).join(' ');
+  else if (x.startsWith('-') && x.length > 1) die(2, `unknown option ${x}\n${USAGE}`);
+  else file = x;
+}
+
+async function call(method, path, body) {
+  try {
+    const r = await fetch(URL_ + path, { method, headers: { authorization: `Bearer ${CRED}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(12 * 60 * 1000) });
+    const j = await r.json().catch(() => ({}));
+    return { status: r.status, body: j };
+  } catch (e) { return { status: 0, body: { message: `cannot reach the transcription service (${e.cause?.code || e.message})` } }; }
+}
+const why = (r) => r.body.message || r.body.error || `the server answered ${r.status}`;
+const mmss = (s) => { s = Math.max(0, Math.round(Number(s) || 0)); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+
+if (status) {
+  if (!URL_ || !CRED || !UID) { if (json) console.log(JSON.stringify({ ok: true, enabled: false })); else console.log('transcription: not available in this sandbox (no MAM_MEDIA_URL / MAM_MEDIA_CREDENTIAL / MAM_MEDIA_UID)'); process.exit(2); }
+  const r = await call('GET', `/status/${UID}`);
+  if (r.status !== 200) die(1, why(r), { status: r.status });
+  const s = r.body;
+  if (json) console.log(JSON.stringify(s));
+  else console.log(`transcription: ${s.enabled ? 'enabled' : 'NOT available on this deploy'}; today ${s.used_min} of ${s.daily_min || 'unlimited'} minutes used${s.max_mb ? `; files up to ${s.max_mb} MB` : ''}`);
+  process.exit(s.enabled ? 0 : 1);
+}
+
+if (!file) die(2, USAGE);
+if (!existsSync(file) || !statSync(file).isFile()) die(2, `file not found: ${file}`);
+if (!URL_ || !CRED || !UID) off();
+const st = await call('GET', `/status/${UID}`); // the per-file cap depends on the member's plan: ask before reading and sending the file
+const maxMb = st.status === 200 && Number(st.body.max_mb) > 0 ? Number(st.body.max_mb) : 25; // an older app has no max_mb: its cap was 25 MB
+if (statSync(file).size > maxMb * 1024 * 1024) die(1, `the file is larger than ${maxMb} MB (the limit of your plan)`);
+const r = await call('POST', `/transcribe/${UID}`, { name: basename(file), data: readFileSync(file).toString('base64'), language, translate });
+if (r.status !== 200 || !r.body.ok) die(1, why(r), { status: r.status });
+const t = r.body;
+console.error(`mam-transcribe: language ${t.language || 'unknown'}${translate ? ' (translated to English)' : ''}, duration ${mmss(t.duration)}`);
+if (outFile) writeFileSync(outFile, t.text + '\n');
+if (json) console.log(JSON.stringify(t));
+else if (!outFile) console.log(t.text);
+process.exit(0);

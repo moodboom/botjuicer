@@ -1,0 +1,8 @@
+# Litestream for deploy/compose (profile `litestream`): the app's SQLite file -> MAM_LITESTREAM_URL, which is any S3-compatible
+# URL (s3://bucket/path, optionally ?endpoint=https://host&region=r&forcePathStyle=true) or a file URL (file:///replica/mam).
+# Credentials: LITESTREAM_ACCESS_KEY_ID / LITESTREAM_SECRET_ACCESS_KEY in litestream.env, or none on AWS (EC2 instance role).
+# Restore-on-empty is the `restore` service in compose.yml.
+dbs:
+  - path: /data/mam.sqlite
+    replicas:
+      - url: ${MAM_LITESTREAM_URL}

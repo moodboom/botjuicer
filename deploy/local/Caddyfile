@@ -1,0 +1,15 @@
+# deploy/local/Caddyfile - https in front of the local stack (deploy/local/https.yml). MAM_LOCAL_NAME = the host name or address the
+# other devices type. The certificate comes from this caddy's own authority; nothing here talks to the internet.
+{
+	auto_https disable_redirects
+}
+{$MAM_LOCAL_NAME} {
+	tls internal
+	reverse_proxy nginx:80 {
+		flush_interval -1
+		transport http {
+			read_timeout 1h
+			write_timeout 1h
+		}
+	}
+}

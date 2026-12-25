@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<opml version="2.0">
+  <head>
+    <ownerEmail>someone@example.test</ownerEmail>
+  </head>
+  <body>
+    <outline text="Launch &lt;b&gt;plan&lt;/b&gt; Q1" _note="Owner: Sam &amp;amp; Lee&#10;Review weekly">
+      <outline text="Website" _note="Copy is in &lt;a href=&quot;https://example.test/doc?a=1&amp;amp;b=2&quot;&gt;the doc&lt;/a&gt;">
+        <outline text="Landing page &lt;i&gt;hero&lt;/i&gt;">
+          <outline text="Pick the headline" _note="Three candidates"/>
+          <outline text="Hero image" _complete="true"/>
+          <outline text="Pricing table"/>
+        </outline>
+        <outline text="Footer links"/>
+      </outline>
+      <outline text="Announcement" _complete="true">
+        <outline text="Draft"/>
+        <outline text="Send"/>
+      </outline>
+      <outline text="Press list"/>
+    </outline>
+    <outline text="Research &amp; reading">
+      <outline text="Papers">
+        <outline text="Attention is all you need"/>
+        <outline text="Scaling laws" _note="Skim sections 3 and 4"/>
+      </outline>
+      <outline text="Books">
+        <outline text="Thinking, Fast and Slow" _complete="true"/>
+        <outline text="The Mythical Man-Month"/>
+      </outline>
+    </outline>
+    <outline text="Home">
+      <outline text="Call the plumber" _note="Number is on the fridge"/>
+      <outline text="Renew passport" _complete="true"/>
+      <outline text="Garden">
+        <outline text="Order seeds"/>
+        <outline text="Fix the fence" _note="Needs 6 posts"/>
+        <outline text="Compost bin" _complete="true"/>
+      </outline>
+    </outline>
+    <outline text="Read &lt;a href=&quot;javascript:alert(1)&quot;&gt;this&lt;/a&gt; later"/>
+    <outline text="Taxes" _complete="true"/>
+    <outline text=""/>
+    <outline text="Ideas">
+      <outline text="App for plant watering"/>
+      <outline text="Podcast about old maps"/>
+      <outline text="Learn the cello" _note="Ask Maria for a teacher"/>
+    </outline>
+  </body>
+</opml>

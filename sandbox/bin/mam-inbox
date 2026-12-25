@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+# mam-inbox - read the member's own mailbox over IMAP and leave drafts for them to review (docs/design/email.md). Python stdlib only.
+# There is NO sending code here: the writes are APPEND of a draft (flag \Draft, header X-Mam-Draft) to the Drafts folder, and `draft --delete`,
+# which removes a draft this helper saved (nothing else). The member sends from their own mail program. Mailboxes are opened read-only
+# (EXAMINE, BODY.PEEK): reading never marks a mail as seen. `draft --delete` (cmd_draft_delete) is the ONLY place a folder is selected
+# read-write or STORE / EXPUNGE is sent, and only in the Drafts folder, only after the mail proved to be one of our own drafts.
+#   mam-inbox status [--json] [--check]
+#   mam-inbox setup [--address A] [--host H] [--port N] [--security ssl|starttls|plain] [--user U] [--via SSHNAME] [--password-stdin]
+#   mam-inbox setup --json-stdin        one JSON object in, one JSON line out (the app's form)
+#   mam-inbox forget
+#   mam-inbox folders [--json]
+#   mam-inbox search [-f FOLDER] [--from X] [--to X] [--subject X] [--text X] [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--unseen] [-n 20] [--json]
+#   mam-inbox read   [-f FOLDER] UID [--html] [--raw] [--json]
+#   mam-inbox save   [-f FOLDER] UID [-d DIR] [--all | N ...]      attachments, inside the current directory only (default upload/mail)
+#   mam-inbox draft  --to A[,B] [--cc ..] [--bcc ..] [--subject S] [--reply UID] [-f FOLDER] [-a FILE]... [BODY | stdin]
+#   mam-inbox draft  --delete UID                                   delete a draft this helper saved (Drafts folder only)
+# Account: $MAM_INBOX_CONFIG or ~/.config/mam/inbox.json (mode 0600). The password is never printed.
+# Exit codes: 0 done, 1 failed (reason on stderr), 2 bad usage, 3 no account configured yet.
+# $MAM_INBOX_SSH names the ssh binary used for the "via" tunnel (default ssh; for tests).
+import argparse
+import atexit
+import base64
+import getpass
+import imaplib
+import json
+import mimetypes
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from email import policy
+from email.message import EmailMessage
+from email.parser import BytesParser
+from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
+
+NOACCOUNT = 'no mail account yet: set one up in the project settings (Email) or run: mam-inbox setup'
+LOOPBACK = ('127.0.0.1', '::1', 'localhost')
+SECRETS = []
+_tunnel = None
+_json_mode = False
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=1):
+        super().__init__(msg)
+        self.code = code
+
+
+def scrub(s):
+    s = str(s)
+    for sec in SECRETS:
+        if sec:
+            s = s.replace(sec, '***')
+    return s
+
+
+def die(code, msg):
+    sys.stderr.write('mam-inbox: %s\n' % scrub(msg))
+    sys.exit(code)
+
+
+# ---------- config ----------
+def cfg_path():
+    return os.environ.get('MAM_INBOX_CONFIG') or os.path.expanduser('~/.config/mam/inbox.json')
+
+
+def load_cfg():
+    try:
+        with open(cfg_path(), encoding='utf-8') as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        raise Fail(NOACCOUNT, 3)
+    if not isinstance(c, dict) or not c.get('address') or not c.get('host'):
+        raise Fail(NOACCOUNT, 3)
+    SECRETS.append(c.get('password') or '')
+    return c
+
+
+def save_cfg(c):
+    p = cfg_path()
+    d = os.path.dirname(os.path.abspath(p))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = '%s.tmp%d' % (p, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(c, indent=2) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+PRESETS = {}
+for _doms, _h in ((('gmail.com', 'googlemail.com'), 'imap.gmail.com'), (('icloud.com', 'me.com', 'mac.com'), 'imap.mail.me.com'),
+                  (('yahoo.com',), 'imap.mail.yahoo.com'), (('fastmail.com', 'fastmail.fm'), 'imap.fastmail.com'),
+                  (('gmx.com', 'gmx.net', 'gmx.de'), 'imap.gmx.net')):
+    for _d in _doms:
+        PRESETS[_d] = _h
+PROTON = ('proton.me', 'protonmail.com', 'pm.me')
+
+
+def build_cfg(address, password, host=None, port=None, security=None, user=None, via=None):
+    address = (address or '').strip()
+    if address.count('@') != 1 or re.search(r'[\s\x00-\x1f\x7f]', address) or address.startswith('@') or address.endswith('@'):
+        raise Fail('bad address: %r' % address)
+    domain = address.split('@')[1].lower()
+    host = (host or '').strip()
+    via = (via or '').strip()
+    security = (security or 'ssl').strip().lower()
+    if not host:
+        if domain in PROTON:
+            raise Fail('Proton needs Proton Bridge running on your own computer: give its server, port and the computer it runs on '
+                       '(--host 127.0.0.1 --port 1143 --security starttls --via <ssh name>) and the Bridge password')
+        if domain not in PRESETS:
+            raise Fail('unknown mail server for %s: give --host (and --port, --security)' % domain)
+        host = PRESETS[domain]
+    if security not in ('ssl', 'starttls', 'plain'):
+        raise Fail('security must be ssl, starttls or plain')
+    if not re.match(r'^[A-Za-z0-9][A-Za-z0-9.-]*$', host):
+        raise Fail('bad server name: %r' % host)
+    if via and not re.match(r'^[A-Za-z0-9][A-Za-z0-9._@-]*$', via):
+        raise Fail('bad ssh name: %r' % via)
+    if port in (None, ''):
+        port = 993 if security == 'ssl' else 143
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise Fail('bad port')
+    if not 1 <= port <= 65535:
+        raise Fail('bad port: must be 1-65535')
+    if security == 'plain' and not (host in LOOPBACK or via):
+        raise Fail('plain (unencrypted) is only allowed to this computer itself or through an ssh tunnel (--via)')
+    password = str(password or '')
+    if host.lower().endswith('gmail.com'):
+        password = re.sub(r'\s+', '', password)
+    if not password:
+        raise Fail('no password given')
+    SECRETS.append(password)
+    user = (user or '').strip() or address
+    return {'address': address, 'user': user, 'host': host, 'port': port, 'security': security, 'via': via, 'password': password, 'drafts': ''}
+
+
+# ---------- modified UTF-7 / quoting ----------
+def utf7_enc(s):
+    out, run = [], ''
+
+    def flush():
+        nonlocal run
+        if run:
+            b = base64.b64encode(run.encode('utf-16-be')).decode('ascii').rstrip('=').replace('/', ',')
+            out.append('&' + b + '-')
+            run = ''
+    for ch in s:
+        if 0x20 <= ord(ch) <= 0x7e:
+            flush()
+            out.append('&-' if ch == '&' else ch)
+        else:
+            run += ch
+    flush()
+    return ''.join(out)
+
+
+def utf7_dec(s):
+    def rep(m):
+        t = m.group(1)
+        if t == '':
+            return '&'
+        t = t.replace(',', '/')
+        t += '=' * (-len(t) % 4)
+        try:
+            return base64.b64decode(t).decode('utf-16-be')
+        except Exception:
+            return m.group(0)
+    return re.sub(r'&([^-]*)-', rep, s)
+
+
+def q(name):
+    return '"' + utf7_enc(name).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+# ---------- connection ----------
+def is_loopback(h):
+    return h in LOOPBACK
+
+
+def stop_tunnel():
+    global _tunnel
+    p, _tunnel = _tunnel, None
+    if p is not None and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+atexit.register(stop_tunnel)
+
+
+def start_tunnel(c):
+    global _tunnel
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    lport = s.getsockname()[1]
+    s.close()
+    ssh = os.environ.get('MAM_INBOX_SSH') or 'ssh'
+    cmd = [ssh, '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10', '-N',
+           '-L', '127.0.0.1:%d:%s:%d' % (lport, c['host'], int(c['port'])), c['via']]
+    try:
+        _tunnel = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise Fail('cannot start ssh: %s' % e.strerror)
+    end = time.time() + 12
+    while time.time() < end:
+        if _tunnel.poll() is not None:
+            tail = (_tunnel.stderr.read() or b'').decode('utf-8', 'replace').strip().splitlines()[-3:]
+            raise Fail('ssh to %s failed: %s' % (c['via'], ' '.join(tail) or 'exit %s' % _tunnel.returncode))
+        try:
+            socket.create_connection(('127.0.0.1', lport), timeout=0.5).close()
+            return lport
+        except OSError:
+            time.sleep(0.1)
+    raise Fail('ssh tunnel to %s did not come up in 12 seconds' % c['via'])
+
+
+def errtext(e):
+    a = e.args[0] if getattr(e, 'args', None) else e
+    if isinstance(a, bytes):
+        a = a.decode('utf-8', 'replace')
+    return scrub(a)
+
+
+def connect(c, login=True):
+    host, port = c['host'], int(c['port'])
+    via = c.get('via') or ''
+    lax = is_loopback(host) or bool(via)
+    if via:
+        port = start_tunnel(c)
+        host = '127.0.0.1'
+    ctx = ssl.create_default_context()
+    if lax:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        sec = c.get('security', 'ssl')
+        if sec == 'ssl':
+            M = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=15)
+        else:
+            M = imaplib.IMAP4(host, port, timeout=15)
+            if sec == 'starttls':
+                M.starttls(ssl_context=ctx)
+        M.sock.settimeout(30)
+        if login:
+            M.login(c.get('user') or c['address'], c['password'])
+    except imaplib.IMAP4.error as e:
+        raise Fail('login or server refused: %s' % errtext(e))
+    except (OSError, EOFError) as e:
+        raise Fail('cannot reach the mail server %s:%s: %s' % (c['host'], c['port'], scrub(e)))
+    return M
+
+
+def ok(typ_data, what):
+    typ, data = typ_data
+    if typ != 'OK':
+        raise Fail('%s failed: %s' % (what, ' '.join(errtext_item(x) for x in (data or []))))
+    return data
+
+
+def errtext_item(x):
+    if isinstance(x, tuple):
+        x = x[0]
+    return scrub(x.decode('utf-8', 'replace') if isinstance(x, bytes) else x)
+
+
+def examine(M, folder):
+    typ, data = M.select(q(folder), readonly=True)
+    if typ != 'OK':
+        raise Fail('cannot open folder %s: %s' % (folder, ' '.join(errtext_item(x) for x in data or [])))
+
+
+# ---------- LIST ----------
+SPECIAL = {'\\drafts': 'Drafts', '\\sent': 'Sent', '\\trash': 'Trash', '\\junk': 'Junk', '\\all': 'All', '\\archive': 'Archive'}
+
+
+def list_folders(M):
+    data = ok(M.list(), 'LIST')
+    out = []
+    pending = None
+    for it in data:
+        if it is None:
+            continue
+        if isinstance(it, tuple):
+            line, lit = it[0].decode('utf-8', 'replace'), it[1].decode('utf-8', 'replace')
+            m = re.match(r'^\((?P<f>[^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+\{\d+\}$', line)
+            if m:
+                out.append((m.group('f').split(), utf7_dec(lit)))
+            continue
+        line = it.decode('utf-8', 'replace')
+        m = re.match(r'^\((?P<f>[^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(?P<n>.+)$', line)
+        if not m:
+            continue
+        n = m.group('n').strip()
+        if n.startswith('"') and n.endswith('"') and len(n) >= 2:
+            n = re.sub(r'\\(.)', r'\1', n[1:-1])
+        out.append((m.group('f').split(), utf7_dec(n)))
+    del pending
+    res = []
+    for flags, name in out:
+        low = [f.lower() for f in flags]
+        if '\\noselect' in low or '\\nonexistent' in low:
+            continue
+        sp = next((SPECIAL[f] for f in low if f in SPECIAL), '')
+        res.append({'name': name, 'special': sp, 'flags': flags})
+    return res
+
+
+# ---------- message helpers ----------
+def parse_headers(b):
+    return BytesParser(policy=policy.default).parsebytes(b, headersonly=True)
+
+
+def hstr(msg, name):
+    try:
+        v = msg[name]
+        return '' if v is None else ' '.join(str(v).split())
+    except Exception:
+        return ' '.join(str(msg.get_all(name, [''])[0]).split())
+
+
+def fmt_date(s):
+    try:
+        return parsedate_to_datetime(s).strftime('%Y-%m-%d %H:%M')
+    except Exception:
+        return ''
+
+
+def parse_fetch(data):
+    ents = []
+    for it in data or []:
+        if isinstance(it, tuple):
+            ents.append({'meta': it[0], 'lit': it[1]})
+        elif isinstance(it, bytes):
+            if not ents or re.match(rb'^\d+ \(', it):
+                ents.append({'meta': it, 'lit': b''})
+            else:
+                ents[-1]['meta'] += b' ' + it
+    return ents
+
+
+def part_text(part):
+    try:
+        return part.get_content()
+    except Exception:
+        b = part.get_payload(decode=True) or b''
+        return b.decode(part.get_content_charset() or 'utf-8', 'replace')
+
+
+class Strip(HTMLParser):
+    BLOCK = {'p', 'div', 'br', 'tr', 'table', 'ul', 'ol', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'section', 'article', 'pre'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip, self.href = [], 0, []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('script', 'style', 'head'):
+            self.skip += 1
+        elif tag == 'li':
+            self.out.append('\n- ')
+        elif tag in self.BLOCK:
+            self.out.append('\n')
+        if tag == 'a':
+            self.href.append((dict(attrs).get('href') or '', len(self.out)))
+
+    def handle_endtag(self, tag):
+        if tag in ('script', 'style', 'head'):
+            self.skip = max(0, self.skip - 1)
+        elif tag in self.BLOCK:
+            self.out.append('\n')
+        if tag == 'a' and self.href:
+            h, at = self.href.pop()
+            txt = ''.join(self.out[at:]).strip()
+            if h and not h.startswith(('#', 'mailto:', 'javascript:')) and h != txt:
+                self.out.append(' (%s)' % h)
+
+    def handle_data(self, d):
+        if not self.skip:
+            self.out.append(d)
+
+
+def html_to_text(h):
+    p = Strip()
+    try:
+        p.feed(h)
+        p.close()
+    except Exception:
+        pass
+    t = ''.join(p.out)
+    lines = [re.sub(r'[ \t\r\f\v\xa0]+', ' ', ln).strip() for ln in t.split('\n')]
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
+
+
+def attachments_of(msg):
+    out = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disp = part.get_content_disposition()
+        fn = part.get_filename()
+        if disp == 'attachment' or fn or (disp == 'inline' and part.get_content_maintype() != 'text'):
+            out.append(part)
+    return out
+
+
+def sanitize(name, n):
+    name = os.path.basename((name or '').replace('\\', '/'))
+    name = re.sub(r'[\x00-\x1f\x7f]', '', name).strip().lstrip('.').strip()
+    return name[:200] or 'attachment-%d' % n
+
+
+def fetch_raw(M, uid, folder):
+    examine(M, folder)
+    data = ok(M.uid('FETCH', uid, '(BODY.PEEK[])'), 'FETCH')
+    for e in parse_fetch(data):
+        if e['lit']:
+            return e['lit']
+    raise Fail('no mail with UID %s in %s' % (uid, folder))
+
+
+# ---------- commands ----------
+def cmd_status(a):
+    global _json_mode
+    _json_mode = a.json
+    try:
+        c = load_cfg()
+    except Fail as e:
+        if a.json:
+            print(json.dumps({'ok': True, 'configured': False}))
+        raise e
+    info = {'ok': True, 'configured': True, 'address': c['address'], 'host': c['host'], 'port': int(c['port']), 'security': c.get('security', 'ssl'),
+            'via': c.get('via') or ''}
+    if a.check:
+        try:
+            M = connect(c)
+            M.logout()
+            info['login'] = 'ok'
+        except Fail as e:
+            if a.json:
+                info.update(ok=False, login='failed', error=str(e))
+                print(json.dumps(info))
+            raise
+    if a.json:
+        print(json.dumps(info))
+    else:
+        print('address:  %s' % info['address'])
+        print('server:   %s:%s' % (info['host'], info['port']))
+        print('security: %s' % info['security'])
+        print('via:      %s' % (info['via'] or '-'))
+        if a.check:
+            print('login:    ok')
+
+
+def cmd_setup(a):
+    global _json_mode
+    if a.json_stdin:
+        _json_mode = True
+        try:
+            d = json.loads(sys.stdin.read())
+            if not isinstance(d, dict):
+                raise ValueError
+        except ValueError:
+            raise Fail('bad JSON on stdin')
+        SECRETS.append(str(d.get('password') or ''))
+        c = build_cfg(d.get('address'), d.get('password'), d.get('host'), d.get('port'), d.get('security'), d.get('user'), d.get('via'))
+        M = connect(c)
+        try:
+            M.logout()
+        except Exception:
+            pass
+        save_cfg(c)
+        print(json.dumps({'ok': True, 'address': c['address'], 'host': c['host'], 'via': c['via']}))
+        return
+    tty = sys.stdin.isatty()
+    address = a.address
+    if not address:
+        if not tty:
+            raise Fail('give --address', 2)
+        address = input('Email address: ')
+    if a.password_stdin:
+        password = sys.stdin.readline().rstrip('\r\n')
+    elif tty:
+        password = getpass.getpass('Password (app password): ')
+    else:
+        raise Fail('give the password with --password-stdin', 2)
+    SECRETS.append(password)
+    c = build_cfg(address, password, a.host, a.port, a.security, a.user, a.via)
+    M = connect(c)
+    try:
+        M.logout()
+    except Exception:
+        pass
+    save_cfg(c)
+    print('mail account saved: %s' % c['address'])
+
+
+def cmd_forget(a):
+    try:
+        os.unlink(cfg_path())
+    except FileNotFoundError:
+        pass
+    print('mail account removed')
+
+
+def cmd_folders(a):
+    M = connect(load_cfg())
+    try:
+        fl = list_folders(M)
+    finally:
+        _quit(M)
+    if a.json:
+        print(json.dumps({'ok': True, 'folders': fl}))
+    else:
+        for f in fl:
+            print(f['name'] + ('  [%s]' % f['special'] if f['special'] else ''))
+
+
+def _quit(M):
+    try:
+        M.logout()
+    except Exception:
+        pass
+
+
+MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+
+def imap_date(s, what):
+    m = re.match(r'^(\d{4})-(\d{2})-(\d{2})$', s or '')
+    if not m or not 1 <= int(m.group(2)) <= 12:
+        raise Fail('%s must be YYYY-MM-DD' % what, 2)
+    return '%d-%s-%s' % (int(m.group(3)), MONTHS[int(m.group(2)) - 1], m.group(1))
+
+
+def cmd_search(a):
+    n = max(1, min(200, a.n))
+    terms = []  # str (ascii), or ('s', text) for a string term
+    if a.unseen:
+        terms.append('UNSEEN')
+    for key, val in (('FROM', a.from_), ('TO', a.to), ('SUBJECT', a.subject), ('TEXT', a.text)):
+        if val:
+            terms += [key, ('s', val)]
+    if a.since:
+        terms += ['SINCE', imap_date(a.since, '--since')]
+    if a.before:
+        terms += ['BEFORE', imap_date(a.before, '--before')]
+    if not terms:
+        terms = ['ALL']
+    nonascii = any(isinstance(t, tuple) and not t[1].isascii() for t in terms)
+
+    def build(use_literal):
+        args, lit = [], None
+        last_na = max((i for i, t in enumerate(terms) if isinstance(t, tuple) and not t[1].isascii()), default=-1)
+        for i, t in enumerate(terms):
+            if not isinstance(t, tuple):
+                args.append(t)
+            elif t[1].isascii() or not (use_literal and i == last_na and i == len(terms) - 1):
+                b = t[1].encode('utf-8')
+                args.append(b'"' + b.replace(b'\\', b'\\\\').replace(b'"', b'\\"') + b'"')
+            else:
+                lit = t[1].encode('utf-8')
+        return args, lit
+
+    M = connect(load_cfg())
+    try:
+        examine(M, a.folder)
+        res = None
+        tries = [(True, True), (False, True), (False, False)] if nonascii else [(False, False)]
+        err = None
+        for use_lit, cs in tries:
+            args, lit = build(use_lit)
+            pre = ['CHARSET', 'UTF-8'] if cs else []
+            M.literal = lit
+            try:
+                typ, data = M.uid('SEARCH', *pre, *args)
+            except imaplib.IMAP4.error as e:
+                typ, data, err = 'NO', [], errtext(e)
+            M.literal = None
+            if typ == 'OK':
+                res = data
+                break
+        if res is None:
+            raise Fail('SEARCH failed: %s' % (err or 'server refused the search'))
+        uids = sorted((int(x) for x in b' '.join(x for x in res if isinstance(x, bytes)).split()), reverse=True)
+        pick = uids[:n]
+        mails = []
+        if pick:
+            data = ok(M.uid('FETCH', ','.join(map(str, pick)),
+                            '(FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID)])'), 'FETCH')
+            by = {}
+            for e in parse_fetch(data):
+                um = re.search(rb'UID (\d+)', e['meta'])
+                if not um:
+                    continue
+                fm = re.search(rb'FLAGS \(([^)]*)\)', e['meta'])
+                sm = re.search(rb'RFC822\.SIZE (\d+)', e['meta'])
+                h = parse_headers(e['lit'])
+                by[int(um.group(1))] = {
+                    'uid': int(um.group(1)), 'date': fmt_date(hstr(h, 'date')), 'from': hstr(h, 'from'), 'to': hstr(h, 'to'),
+                    'subject': hstr(h, 'subject'), 'size': int(sm.group(1)) if sm else 0,
+                    'seen': b'\\Seen' in (fm.group(1).split() if fm else [])}
+            mails = [by[u] for u in pick if u in by]
+    finally:
+        _quit(M)
+    if a.json:
+        print(json.dumps({'ok': True, 'folder': a.folder, 'total': len(uids), 'mails': mails}))
+    else:
+        for m in mails:
+            print('%s%d  %s  %s  %s' % ('' if m['seen'] else '*', m['uid'], m['date'], m['from'], m['subject']))
+
+
+def check_uid(u):
+    if not re.match(r'^\d+$', str(u)):
+        raise Fail('UID must be a number', 2)
+
+
+def cmd_read(a):
+    check_uid(a.uid)
+    M = connect(load_cfg())
+    try:
+        raw = fetch_raw(M, a.uid, a.folder)
+    finally:
+        _quit(M)
+    if a.raw:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+        return
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    atts = attachments_of(msg)
+    html_part = msg.get_body(preferencelist=('html',))
+    if a.html:
+        if html_part is None:
+            raise Fail('this mail has no html part')
+        print(part_text(html_part))
+        return
+    plain = msg.get_body(preferencelist=('plain',))
+    if plain is not None:
+        text = part_text(plain)
+    elif html_part is not None:
+        text = html_to_text(part_text(html_part))
+    else:
+        text = ''
+    alist = []
+    for i, p in enumerate(atts, 1):
+        alist.append({'n': i, 'name': p.get_filename() or 'attachment-%d' % i, 'type': p.get_content_type(),
+                      'size': len(p.get_payload(decode=True) or b'')})
+    if a.json:
+        print(json.dumps({'ok': True, 'uid': int(a.uid), 'folder': a.folder, 'from': hstr(msg, 'from'), 'to': hstr(msg, 'to'), 'cc': hstr(msg, 'cc'),
+                          'date': hstr(msg, 'date'), 'subject': hstr(msg, 'subject'), 'message_id': hstr(msg, 'message-id'), 'text': text,
+                          'attachments': alist}))
+        return
+    print('From: ' + hstr(msg, 'from'))
+    print('To: ' + hstr(msg, 'to'))
+    if hstr(msg, 'cc'):
+        print('Cc: ' + hstr(msg, 'cc'))
+    print('Date: ' + hstr(msg, 'date'))
+    print('Subject: ' + hstr(msg, 'subject'))
+    print()
+    print(text.rstrip('\n'))
+    if alist:
+        print()
+        print('Attachments:')
+        for x in alist:
+            print('%d  %s  %s  %d' % (x['n'], x['name'], x['type'], x['size']))
+
+
+def cmd_save(a):
+    check_uid(a.uid)
+    base = os.path.realpath(os.getcwd())
+    target = os.path.realpath(os.path.join(base, a.dir))
+    if not (target == base or target.startswith(base + os.sep)):
+        raise Fail('attachments are saved inside the current project only')
+    M = connect(load_cfg())
+    try:
+        raw = fetch_raw(M, a.uid, a.folder)
+    finally:
+        _quit(M)
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    atts = attachments_of(msg)
+    if a.all or not a.nums:
+        want = list(range(1, len(atts) + 1))
+    else:
+        want = a.nums
+    for n in want:
+        if not 1 <= n <= len(atts):
+            raise Fail('no attachment %d (this mail has %d)' % (n, len(atts)))
+    os.makedirs(target, exist_ok=True)
+    if os.path.realpath(target) != target and not os.path.realpath(target).startswith(base + os.sep):
+        raise Fail('attachments are saved inside the current project only')
+    for n in want:
+        part = atts[n - 1]
+        name = sanitize(part.get_filename(), n)
+        stem, ext = os.path.splitext(name)
+        k = 0
+        while True:
+            cand = name if k == 0 else '%s-%d%s' % (stem, k, ext)
+            path = os.path.join(target, cand)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                break
+            except FileExistsError:
+                k += 1
+        with os.fdopen(fd, 'wb') as f:
+            f.write(part.get_payload(decode=True) or b'')
+        print(os.path.relpath(path, base))
+
+
+def find_drafts(M, c):
+    if c.get('drafts'):
+        return c['drafts']
+    fl = list_folders(M)
+    for f in fl:
+        if f['special'] == 'Drafts':
+            return f['name']
+    names = {f['name'] for f in fl}
+    for cand in ('Drafts', 'INBOX.Drafts'):
+        if cand in names:
+            return cand
+    raise Fail('cannot find the Drafts folder: set "drafts" in %s' % cfg_path())
+
+
+MSGID_RE = re.compile(r'^<\d+\.\d+\.\d+@([^<>@\s]+)>$')
+
+
+def own_draft(o, address):
+    # a draft this helper saved: our marker header, or (saved before the marker) a make_msgid-shaped Message-ID on the member's domain + From = the member
+    if hstr(o, 'x-mam-draft'):
+        return True
+    m = MSGID_RE.match(hstr(o, 'message-id'))
+    dom = address.split('@')[-1].lower()
+    return bool(m and m.group(1).lower() == dom and parseaddr(hstr(o, 'from'))[1].lower() == address.lower())
+
+
+def cmd_draft_delete(a):
+    # The ONLY write besides APPEND: the one place a folder is selected read-write and STORE / EXPUNGE are sent. Drafts folder only, and only for a
+    # mail that proved (read-only first) to be a draft this helper saved; never any other mail.
+    check_uid(a.delete)
+    uid = str(a.delete)
+    c = load_cfg()
+    M = connect(c)
+    try:
+        folder = find_drafts(M, c)
+        examine(M, folder)
+        data = ok(M.uid('FETCH', uid, '(FLAGS BODY.PEEK[HEADER])'), 'FETCH')
+        lit = next((e['lit'] for e in parse_fetch(data) if e['lit']), None)
+        if not lit:
+            raise Fail('no mail with UID %s in %s' % (uid, folder))
+        o = parse_headers(lit)
+        if not own_draft(o, c['address']):
+            raise Fail('UID %s in %s is not a draft saved by mam-inbox: not deleted' % (uid, folder))
+        subject = hstr(o, 'subject')
+        ok(M.select(q(folder)), 'SELECT')
+        ok(M.uid('STORE', uid, '+FLAGS.SILENT', '(\\Deleted)'), 'STORE')
+        caps = [str(x).upper() for x in (M.capabilities or ())]
+        if 'UIDPLUS' in caps:
+            ok(M.uid('EXPUNGE', uid), 'UID EXPUNGE')
+            done = True
+        else:
+            found = ok(M.uid('SEARCH', None, 'DELETED'), 'SEARCH')
+            deleted = (found[0] or b'').split() if found else []
+            done = deleted == [uid.encode()]
+            if done:
+                ok(M.expunge(), 'EXPUNGE')
+    finally:
+        _quit(M)
+    if done:
+        print('draft deleted from %s: %s' % (folder, subject))
+    else:
+        print('draft marked deleted in %s (the mail program removes it when it tidies the folder): %s' % (folder, subject))
+
+
+def cmd_draft(a):
+    if a.delete:
+        if a.to or a.cc or a.bcc or a.subject or a.reply or a.body is not None or a.attach:
+            raise Fail('--delete UID cannot be combined with --to/--cc/--bcc/--subject/--reply/-a/body', 2)
+        return cmd_draft_delete(a)
+    if not a.reply and not a.to:
+        raise Fail('--to is required (or --reply UID)', 2)
+    if not a.reply and not a.subject:
+        raise Fail('--subject is required (or --reply UID)', 2)
+    if a.reply:
+        check_uid(a.reply)
+    body = a.body
+    if body is None:
+        body = '' if sys.stdin.isatty() else sys.stdin.read()
+    files = []
+    for fn in a.attach:
+        try:
+            with open(fn, 'rb') as f:
+                files.append((os.path.basename(fn), f.read()))
+        except OSError as e:
+            raise Fail('cannot read attachment %s: %s' % (fn, e.strerror), 2)
+    c = load_cfg()
+    M = connect(c)
+    try:
+        msg = EmailMessage()
+        to, subject = a.to, a.subject
+        if a.reply:
+            examine(M, a.folder)
+            data = ok(M.uid('FETCH', a.reply, '(BODY.PEEK[HEADER])'), 'FETCH')
+            lit = next((e['lit'] for e in parse_fetch(data) if e['lit']), None)
+            if not lit:
+                raise Fail('no mail with UID %s in %s' % (a.reply, a.folder))
+            o = parse_headers(lit)
+            mid = hstr(o, 'message-id')
+            if mid:
+                msg['In-Reply-To'] = mid
+                msg['References'] = (hstr(o, 'references') + ' ' + mid).strip()
+            if not subject:
+                s = hstr(o, 'subject')
+                subject = s if re.match(r'(?i)^re:', s) else 'Re: ' + s
+            if not to:
+                to = hstr(o, 'reply-to') or hstr(o, 'from')
+        msg['From'] = c['address']
+        msg['To'] = to
+        if a.cc:
+            msg['Cc'] = a.cc
+        if a.bcc:
+            msg['Bcc'] = a.bcc
+        msg['Subject'] = subject
+        msg['Date'] = formatdate(localtime=True)
+        msg['Message-ID'] = make_msgid(domain=c['address'].split('@')[1])
+        msg['X-Mam-Draft'] = '1'
+        msg.set_content(body, charset='utf-8')
+        for name, data in files:
+            ct = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+            mt, st = ct.split('/', 1)
+            msg.add_attachment(data, maintype=mt, subtype=st, filename=name)
+        folder = find_drafts(M, c)
+        res = ok(M.append(q(folder), '(\\Draft)', time.time(), msg.as_bytes()), 'APPEND')
+    finally:
+        _quit(M)
+    m = re.search(r'\[APPENDUID \d+ (\d+)\]', ' '.join(errtext_item(x) for x in res or []))
+    print('draft saved in %s%s: %s (not sent)' % (folder, ' (UID %s)' % m.group(1) if m else '', subject))
+
+
+# ---------- main ----------
+def parser():
+    p = argparse.ArgumentParser(prog='mam-inbox', description='Read your own mailbox over IMAP; leave drafts. It cannot send.')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    s = sub.add_parser('status')
+    s.add_argument('--json', action='store_true')
+    s.add_argument('--check', action='store_true')
+    s = sub.add_parser('setup')
+    s.add_argument('--address')
+    s.add_argument('--host')
+    s.add_argument('--port', type=int)
+    s.add_argument('--security', choices=['ssl', 'starttls', 'plain'])
+    s.add_argument('--user')
+    s.add_argument('--via')
+    s.add_argument('--password-stdin', action='store_true')
+    s.add_argument('--json-stdin', action='store_true')
+    sub.add_parser('forget')
+    s = sub.add_parser('folders')
+    s.add_argument('--json', action='store_true')
+    s = sub.add_parser('search')
+    s.add_argument('-f', '--folder', default='INBOX')
+    s.add_argument('--from', dest='from_')
+    s.add_argument('--to')
+    s.add_argument('--subject')
+    s.add_argument('--text')
+    s.add_argument('--since')
+    s.add_argument('--before')
+    s.add_argument('--unseen', action='store_true')
+    s.add_argument('-n', type=int, default=20)
+    s.add_argument('--json', action='store_true')
+    s = sub.add_parser('read')
+    s.add_argument('-f', '--folder', default='INBOX')
+    s.add_argument('uid')
+    s.add_argument('--html', action='store_true')
+    s.add_argument('--raw', action='store_true')
+    s.add_argument('--json', action='store_true')
+    s = sub.add_parser('save')
+    s.add_argument('-f', '--folder', default='INBOX')
+    s.add_argument('uid')
+    s.add_argument('-d', '--dir', default='upload/mail')
+    s.add_argument('--all', action='store_true')
+    s.add_argument('nums', nargs='*', type=int)
+    s = sub.add_parser('draft')
+    s.add_argument('--to')
+    s.add_argument('--cc')
+    s.add_argument('--bcc')
+    s.add_argument('--subject')
+    s.add_argument('--reply')
+    s.add_argument('--delete', metavar='UID')
+    s.add_argument('-f', '--folder', default='INBOX')
+    s.add_argument('-a', '--attach', action='append', default=[])
+    s.add_argument('body', nargs='?')
+    return p
+
+
+def main():
+    a = parser().parse_args()
+    fn = globals()['cmd_' + a.cmd]
+    try:
+        fn(a)
+    except Fail as e:
+        if _json_mode and a.cmd == 'setup':
+            print(json.dumps({'ok': False, 'error': scrub(e)}))
+        die(e.code, str(e))
+    except imaplib.IMAP4.error as e:
+        if _json_mode and a.cmd == 'setup':
+            print(json.dumps({'ok': False, 'error': errtext(e)}))
+        die(1, errtext(e))
+    except (OSError, EOFError, ssl.SSLError) as e:
+        die(1, 'connection problem: %s' % scrub(e))
+    except BrokenPipeError:
+        sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

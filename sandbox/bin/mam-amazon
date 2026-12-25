@@ -1,0 +1,51 @@
+#!/usr/bin/env node
+// mam-amazon - turn a shopping list into ONE Amazon cart link (registry tool `amazon`, skill `amazon`).
+//   mam-amazon link [--title "a few words"] ASIN[:qty] ...     print the link; the title labels the link's button in the app
+//                                      (uses the member's marketplace and optional Associate tag, set in Settings > Amazon)
+//   mam-amazon --status                the marketplace and whether an Associate tag is set
+// The member opens the link in their own logged-in browser, reviews the cart and checks out. This tool never sees an Amazon login, never orders.
+// Exit codes: 0 ok, 1 refused or failed (the reason is printed), 2 not available in this sandbox (no env / not enabled) or bad usage.
+// Talks to $MAM_AMAZON_URL with the bearer $MAM_AMAZON_CREDENTIAL for member $MAM_AMAZON_UID (set at sandbox start while the tool is enabled).
+const URL_ = (process.env.MAM_AMAZON_URL || '').replace(/\/+$/, '');
+const CRED = process.env.MAM_AMAZON_CREDENTIAL || '';
+const UID = Number(process.env.MAM_AMAZON_UID) || 0;
+const USAGE = 'usage: mam-amazon link [--title "a few words"] ASIN[:qty] [ASIN[:qty] ...] | --status   (ASIN = the 10-character id after /dp/ in a product URL)';
+const die = (code, msg) => { console.error(`mam-amazon: ${msg}`); process.exit(code); };
+const off = () => die(2, 'not available in this sandbox: the Amazon tool is not enabled for you (ask your admin), or this sandbox needs a restart to get it');
+
+const a = process.argv.slice(2);
+let title = '';
+{ const i = a.indexOf('--title'); if (i >= 0) { title = a[i + 1] || ''; a.splice(i, 2); } }
+if (a.includes('-h') || a.includes('--help')) { console.log(USAGE); process.exit(0); }
+const status = a.includes('--status');
+const pos = a.filter((x) => !x.startsWith('-'));
+const bad = a.filter((x) => x.startsWith('-') && x !== '--status');
+if (bad.length) die(2, `unknown option ${bad[0]}\n${USAGE}`);
+if (!URL_ || !CRED || !UID) off();
+
+async function call(method, path, body) {
+  try {
+    const r = await fetch(URL_ + `/${UID}${path}`, { method, headers: { authorization: `Bearer ${CRED}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  } catch (e) { return { status: 0, body: { message: `cannot reach the app (${e.cause?.code || e.message})` } }; }
+}
+const fail = (r) => die(r.body?.code === 'bp_amazon_off' ? 2 : 1, r.body?.message || r.body?.error || `the app answered ${r.status}`);
+
+if (status) {
+  const r = await call('GET', '/status');
+  if (r.status !== 200) fail(r);
+  const s = r.body;
+  console.log(`amazon: ${s.enabled ? 'enabled' : 'DISABLED for you right now'}; marketplace ${s.domain}; Associate tag ${s.tag ? 'set' : 'not set'}`);
+  process.exit(s.enabled ? 0 : 2);
+}
+
+if (pos[0] !== 'link' || pos.length < 2) die(2, USAGE);
+const items = [];
+for (const t of pos.slice(1)) {
+  const m = /^([^:]+)(?::(\d+))?$/.exec(t);
+  if (!m) die(2, `"${t}" is not ASIN or ASIN:qty`);
+  items.push({ asin: m[1], ...(m[2] ? { quantity: Number(m[2]) } : {}) });
+}
+const r = await call('POST', '/link', { items, ...(title ? { title } : {}) });
+if (r.status !== 200 || r.body?.ok === false) fail(r);
+console.log(r.body.link);

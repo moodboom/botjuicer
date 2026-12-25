@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# claw-attach <host> <session> <cwd> [model] [start] — ttyd's create-and-attach entry
+# point inside a member's claw sandbox.
+#
+# ttyd runs it per connection via --url-arg:
+#   ?arg=<host>&arg=<session>&arg=<cwd>[&arg=<model>[&arg=start-<id>]]     (the URL includes/claw.php builds)
+# 5th arg `start` = an explicit ▶ start from the dashboard: it clears a "stopped from
+# the journal" marker (see below) so the create is honored; `-` as the model = none.
+# 6th arg (optional, with a start): a conversation id (UUID) to start INSIDE: one conversation per task
+#: a task's chat goes on in its first terminal, `claude --resume <id>`. The same arg brings back a session
+# a rename or move closed: the page passes the id of the conversation that session was writing (mam-ops stop_sessions_info).
+# Used ONLY on create, only when ~/.claude/projects/*/<id>.jsonl exists (the app asked first: mam-ops claw_convo),
+# and `|| claude` after it, so a conversation Claude Code cannot resume still gives a session.
+#
+# There is exactly ONE target: this sandbox. <host> is kept for URL compatibility
+# with the app and must name this sandbox ("sandbox" = the app's virtual host, "local", or the container's hostname);
+# anything else holds the pane with a message rather than guessing. No host table,
+# no ssh hop, no operator-side token: the member signs in to Claude inside the sandbox
+# through Anthropic's own flow, so nothing is injected here.
+#
+# The optional 4th arg is a CLI model alias (fable/opus/sonnet/haiku) or a full
+# model id. It is used ONLY when this call CREATES the session (the has-session
+# gate below): a fresh claw is born on that model via `claude --model <m>`, so the
+# journal's ▶ starts straight onto a chosen model. A plain reattach ignores it.
+#
+# Create-and-run claude in ONE step (claude is born attached to this terminal and
+# is never orphaned), or just attach if the session already exists. The session
+# name is the app's rule (`claude-<path segments joined by ->-<8hex sha1(abspath)>`, journal-claw
+# skill); this script only consumes it.
+#
+# claw-attach --restore   (sandbox-entry, once per container start, before ttyd serves)
+# A container stop (hibernation, a sandbox-image update, a host reboot) kills tmux and every
+# claude in it, but the home volume keeps Claude Code's transcripts. Every session this script
+# creates leaves a LIVE MARKER ~/.cache/claw-live/<session> (line 1 = cwd, line 2 = model, line 3 = what it was started inside: a conversation id, `continue`, or empty); the
+# tmux `session-closed` hook (claw.tmux.conf) removes it whenever a session ends in an orderly
+# way (🛑, /exit, kill-session). Markers that survive into a new container are therefore the
+# sessions the stop took down: --restore recreates each one, detached, resuming its own interactive conversation by id (a fresh session when it has none)
+# so its conversation comes back (2026-11-10: updates must not cost the sessions).
+set -euo pipefail
+
+# ---- THE SIGN-IN TERMINAL (journal-claw skill "The sign-in terminal") ----
+# The session the page opens for a member who has no Claude login yet (the claude-login pseudo-project, server/lib/sandbox.js
+# LOGIN_PROJECT; its name is the app's rule on $HOME/projects/claude-login) is NEVER a session: it runs Claude Code's own sign-in
+# command (`claude auth login`, unmodified, nothing typed for the member) and ends the moment a login exists. No prompt, no shell.
+# It reads nothing the member can write except what Claude Code itself reads in ~/.claude: a fixed PATH without the home, the
+# product's own `claude` beside this script (the product store / the image, read-only for the member), no ~/.config/mam/env.d, and a
+# tmux server of its own (`-L claw-login -f /dev/null`: no conf from the home, no key table, no prefix) that ends with the sign-in.
+LOGIN_SESSION="claude-claude-login-$(printf %s "$HOME/projects/claude-login" | sha1sum | cut -c1-8)"
+SELF="$(readlink -f "$0")"
+# The same answer as mam-chatd's loggedIn(): the login file is there and its sign-in has not ended (only that one date is read).
+logged_in() {
+	local f="$HOME/.claude/.credentials.json" e
+	[ -f "$f" ] || return 1
+	e="$(tr -d ' \t\r\n' < "$f" 2>/dev/null | grep -o '"refreshTokenExpiresAt":[0-9]*' | head -n 1 | cut -d: -f2 || true)"
+	[ -z "$e" ] || [ "$e" -le 0 ] || [ "$e" -ge "$(( $(date +%s) * 1000 ))" ]
+}
+login_env() { PATH=/usr/local/bin:/usr/bin:/bin; export PATH; unset BROWSER BASH_ENV ENV CDPATH; }
+# claw-attach --login-pane: the ONE program of the sign-in terminal's pane. Runs the sign-in until a login exists, then exits (the
+# pane, its session and the tmux server go with it). A sign-in that ends without a login starts again (a new link), at most 10 times.
+# A login that arrives another way while the command waits (a module's own way to connect) ends the command 10 s later.
+if [ "${1:-}" = --login-pane ]; then
+	login_env; cd "$HOME" 2>/dev/null || cd /
+	# The product's own Claude Code, never the one PATH finds (a home may hold another): beside this script, else the managed store's
+	# (read-only in a workspace), else the image's. /usr/local/bin/claude is only a wrapper around the last two.
+	CL=""; for c in "$(dirname "$SELF")/claude" /opt/mam/claude/current/bin/claude /usr/bin/claude; do [ -x "$c" ] && { CL="$c"; break; }; done
+	[ -n "$CL" ] || { echo "Claude Code is not installed in this workspace."; sleep 5; exit 1; }
+	trap : INT QUIT TSTP   # a Ctrl-C ends the sign-in command, never this loop
+	n=0
+	while ! logged_in; do
+		n=$((n + 1))
+		if [ "$n" -gt 10 ]; then echo "The sign-in did not finish. Reload the page to start again."; sleep 5; exit 1; fi
+		t0="$(date +%s)"
+		# the watcher: a login that is there while the command still runs ends the command (this loop's other children) 10 s later
+		( me="$BASHPID"; while sleep 1; do if logged_in; then sleep 10; for c in $(pgrep -P "$$" 2>/dev/null); do [ "$c" = "$me" ] || kill "$c" 2>/dev/null; done; exit 0; fi; done ) </dev/null >/dev/null 2>&1 & wpid=$!
+		"$CL" auth login || true
+		kill "$wpid" 2>/dev/null || true
+		logged_in && break
+		echo; echo "The sign-in did not finish. Starting it again..."
+		[ "$(( $(date +%s) - t0 ))" -ge 5 ] || sleep 3
+	done
+	exit 0
+fi
+RESTORE=""
+if [ "${1:-}" = --restore ]; then RESTORE=1; set -- sandbox restore ""; fi
+HOST="${1:-}"; SESSION="${2:-}"; CWD="${3:-}"; MODEL="${4:-}"; INTENT="${5:-}"; RESUME="${6:-}"
+[ "$MODEL" = - ] && MODEL=""   # placeholder so a 5th arg can ride without a model pin
+case "$HOST"    in ''|*[!a-zA-Z0-9._-]*)  echo "invalid host";    exit 1 ;; esac
+case "$SESSION" in ''|*[!a-zA-Z0-9._-]*)  echo "invalid session"; exit 1 ;; esac
+# a cwd may hold letters and digits of any script (folders in the member's own script, MAM_NATIVE_FOLDER_NAMES); nothing a shell or tmux reads as syntax
+# (the bytes of non-ASCII characters are dropped, then only the ASCII charset is allowed: no ASCII syntax character can get through)
+cwd_ok() { case "$1" in *$'\n'*) return 1 ;; esac; local a; a="$(printf %s "$1" | LC_ALL=C tr -d '\200-\377')" || return 1; case "$a" in *[!a-zA-Z0-9._/-]*) return 1 ;; esac; return 0; }
+cwd_ok "$CWD" || { echo "invalid cwd"; exit 1; }
+case "$MODEL"   in *[!a-zA-Z0-9._:/-]*)   echo "invalid model";   exit 1 ;; esac
+case "$RESUME"  in '') ;; [0-9a-f]*-*-*-*-*) case "$RESUME" in *[!0-9a-f-]*) RESUME="" ;; esac ;; *) RESUME="" ;; esac   # a UUID or nothing
+
+# ttyd RESPAWNS this script the moment it exits, so an instant exit becomes a
+# reconnect storm (flickering pane, one WP auth subrequest per cycle). Every
+# "cannot proceed" path below therefore HOLDS the pane with a readable message
+# instead of exiting; the dashboard tears the pane down on its own poll.
+hold() { printf '%s\n' "$@"; exec sleep 60; }
+
+case "$HOST" in
+	local|sandbox|"$(hostname -s)"|"$(hostname)") ;;   # `sandbox` = the app's virtual host name (server/lib/sandbox.js SANDBOX_HOST)
+	*) hold "This sandbox is not '$HOST' - the pane is pointing at the wrong target." \
+	        "Reload the project pane." ;;
+esac
+
+# The sign-in terminal: decided by the session's name alone, before anything of the home is read (PATH, env.d, the tmux conf).
+# Whatever else the URL carries (folder, model, start id, a conversation) is not used. This entry never creates or attaches a session
+# of the `claw` server: a second run, a reconnect, a run after the login landed all come back here.
+if [ -z "$RESTORE" ] && [ "$SESSION" = "$LOGIN_SESSION" ]; then
+	login_env
+	LT() { tmux -L claw-login -f /dev/null "$@"; }
+	# a sign-in terminal an older claw-attach started is a full session on the `claw` server: end it (no server there = nothing happens)
+	tmux -L claw kill-session -t "=$SESSION" 2>/dev/null || true
+	rm -f "$HOME/.cache/claw-live/$SESSION" 2>/dev/null || true
+	SAID=""
+	while :; do
+		if logged_in; then
+			[ -n "$SAID" ] || { printf '\n%s\n' "Signed in to Claude. Go back to the page."; SAID=1; LT kill-server 2>/dev/null || true; }
+			sleep 2; continue   # stays on this line while the login is there; a sign-out (the plan gate) leads to a new sign-in below
+		fi
+		SAID=""
+		# One sign-in per workspace, under a lock (two connections); every key table emptied and the prefix removed BEFORE the pane
+		# exists, so a client has nothing to reach tmux with. exit-empty (tmux's default) ends the server with the sign-in.
+		MAKE='tmux -L claw-login -f /dev/null has-session -t "=$SESSION" 2>/dev/null || tmux -L claw-login -f /dev/null start-server \; \
+			set -g default-shell /bin/sh \; set -g default-command "" \; set -g prefix None \; set -g prefix2 None \; \
+			unbind-key -a -T root \; unbind-key -a -T prefix \; unbind-key -a -T copy-mode \; unbind-key -a -T copy-mode-vi \; \
+			set -g mouse off \; set -g status off \; set -g remain-on-exit off \; set -g destroy-unattached off \; set -s set-clipboard off \; \
+			set -g default-terminal tmux-256color \; set -g history-limit 2000 \; \
+			new-session -d -s "$SESSION" -c "$HOME" "exec \"$SELF\" --login-pane"'
+		export SESSION SELF
+		if command -v flock >/dev/null 2>&1; then flock -o /tmp/claw-login.lock bash -c "$MAKE" || true; else bash -c "$MAKE" || true; fi
+		LT attach-session -t "=$SESSION" 2>/dev/null || true
+		logged_in && continue
+		if LT has-session -t "=$SESSION" 2>/dev/null; then hold "The sign-in is still open in this workspace." "Reload the page to go on with it."; fi
+		hold "The sign-in ended without a login." "Reload the page to start it again."
+	done
+fi
+
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"   # native-installer claude lives in ~/.local/bin
+export SESSION CWD MODEL
+# IS_SANDBOX=1 + bypassPermissions: the container IS the sandbox (one member, their
+# own files, nothing of ours inside). UNMODIFIED Claude Code, the member's own login.
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW (2026-12-04): every session compacts by itself only at 1M tokens (or the model's own window when that is
+# smaller), not at Claude Code's lower "auto" window: the member recycles the context themselves, with the page's context bar as the guide.
+# idleCompaction off: Claude Code otherwise compacts a session by itself when it sits idle (before the prompt cache expires),
+# in the middle of a task the member walked away from; the member recycles the context themselves. Passed with --settings: their own settings.json is theirs.
+# The workspace's session environment (~/.config/mam/env.d/*.sh: a proxy, a package mirror, a locale, whatever this install or the member
+# wants in every session; docs/modules.md "The session environment") is sourced by the pane's own shell, before the program starts
+# (each file is tried in a subshell first: one that fails there is left out, so a broken file cannot keep a terminal from starting).
+export CLAUDE='for f in "$HOME"/.config/mam/env.d/*.sh; do [ -r "$f" ] && (. "$f") >/dev/null 2>&1 && . "$f"; done; IS_SANDBOX=1 CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 claude --permission-mode bypassPermissions --settings "{\"idleCompaction\":false}"'
+# MODEL is validated to a safe charset above, so appending it unquoted is safe.
+# A connected open model (`open:m<conn>/<model id>`, docs/design/connect-model.md) is the OpenCode harness, never claude: mam-model up <conn> brings its
+# forward up (a plain reason and a key press when it cannot), then OpenCode on 'm<conn>/<id>'. $1 = the pin, $2 = --continue or ''.
+# The pin's charset is checked above; the shape here; the id lands inside single quotes.
+open_cmd() {
+	local pin="${1#open:}" conn mid mb
+	conn="${pin%%/*}"; conn="${conn#m}"; mid="${pin#*/}"
+	case "$conn" in ''|*[!0-9]*) return 1 ;; esac
+	case "$pin" in m*/?*) ;; *) return 1 ;; esac
+	mb="$(command -v mam-model 2>/dev/null || true)"; [ -n "$mb" ] || mb="$(dirname "$(readlink -f "$0")")/mam-model"
+	printf '%s' "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH\"; [ -f \"\$HOME/.config/opencode/opencode.mam.json\" ] && export OPENCODE_CONFIG=\"\$HOME/.config/opencode/opencode.mam.json\"; '$mb' up $conn || { printf \"\\nPress a key to close.\\n\"; IFS= read -rsn1 _ 2>/dev/null || read _; exit 1; }; OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 opencode ${2:+$2 }--model 'm$conn/$mid'"
+}
+case "$MODEL" in
+	open:*)
+		CLAUDE="$(open_cmd "$MODEL" '')" || hold "Not a connected model: $MODEL" "Pick the model again from the list."
+		CLAW_NO_UPDATE=1; export CLAW_NO_UPDATE ;;   # no `claude update` for an OpenCode session
+	?*) CLAUDE="$CLAUDE --model $MODEL" ;;
+esac
+# The resumed conversation (6th arg): never for an OpenCode session; only when its transcript is in this home. The ids have no
+# quote or space (checked above), so they ride in the command unquoted.
+if [ -n "$RESUME" ] && [ "${#RESUME}" = 36 ] && case "$MODEL" in open:*) false ;; *) true ;; esac \
+	&& compgen -G "$HOME/.claude/projects/*/$RESUME.jsonl" >/dev/null 2>&1; then
+	CLAUDE="{ $CLAUDE --resume $RESUME; } || { $CLAUDE; }"
+	STARTIN="$RESUME"
+fi
+export STARTIN   # what the session is started INSIDE (line 3 of its live marker; mam-ops stop_sessions_info reads it): a resume id, or "continue" (--restore)
+# Dedicated-socket tmux conf (truecolor, OSC 8 links, OSC 52 clipboard, no status
+# bar). Shipped from the repo's sandbox/tmux/claw.tmux.conf; absent = tmux defaults.
+export CONF="${CLAW_TMUX_CONF:-$HOME/.config/claw/claw.tmux.conf}"
+[ -f "$CONF" ] || CONF=
+LIVE="$HOME/.cache/claw-live"; mkdir -p "$LIVE"
+export LIVE
+
+# Claude Code keeps a cwd's transcripts in ~/.claude/projects/<key>/*.jsonl (the key rule: claude_key_name in mam-ops). A restore never adds
+# `claude --continue`: on a key two folders share it resumes the other folder's conversation, and where the only transcript is a scheduled
+# job's it resumes that run. A folder with no interactive conversation of its own starts a fresh session.
+# (claude_key is the shell twin of that rule, kept in step with mam-ops claude_key_name by a test; a restore asks mam-ops --own-convo.)
+claude_key() {
+	local k; k="$(printf %s "$1" | LC_ALL=C.UTF-8 sed 's#[^0-9A-Za-z]#-#g')"
+	if [ "${#k}" -gt 200 ] || [ -n "$(printf %s "$1" | LC_ALL=C tr -d '\000-\177')" ]; then
+		printf %s "$(python3 "${MAM_OPS:-$(dirname "$(readlink -f "$0")")/mam-ops}" --claude-key "$1" 2>/dev/null || printf %s "$k")"
+	else printf %s "$k"; fi
+}
+# Two folders can share one key directory (a.b and a_b; 日本 and 中文), and `claude --continue` takes the newest conversation of the KEY: so a restore asks
+# mam-ops --restore-convo what the session comes back on: the marker's own conversation id (line 3) while it still belongs to the folder, else the folder's
+# newest interactive conversation by id, else "continue" when the key holds transcripts that no other folder really shares and that are not all scheduled
+# jobs' runs (as before the folder-name work), else nothing (a fresh session).
+own_convo() { python3 "${MAM_OPS:-$(dirname "$(readlink -f "$0")")/mam-ops}" --restore-convo "$1" "$2" 2>/dev/null; }
+if [ -n "$RESTORE" ]; then
+	for mk in "$LIVE"/*; do
+		[ -f "$mk" ] || continue
+		s="$(basename "$mk")"; cwd="$(sed -n 1p "$mk")"; model="$(sed -n 2p "$mk")"
+		# the marker is member-writable: hold it to the same charsets the URL args get
+		case "$s"     in ''|*[!a-zA-Z0-9._-]*) rm -f "$mk"; continue ;; esac
+		[ "$s" = "$LOGIN_SESSION" ] && { rm -f "$mk"; continue; }   # the sign-in terminal is never a session (a marker an older script left)
+		cwd_ok "$cwd" && [ -n "$cwd" ] || { rm -f "$mk"; continue; }
+		case "$model" in *[!a-zA-Z0-9._:/-]*)  model="" ;; esac
+		[ -d "$cwd" ] || { rm -f "$mk"; continue; }
+		# stopped on purpose just before the container went (same 10 min rule as the marker gate below)
+		[ -n "$(find "$HOME/.cache/claw-stop/$s.stopped" -mmin -10 2>/dev/null)" ] && { rm -f "$mk"; continue; }
+		tmux -L claw has-session -t "=$s" 2>/dev/null && continue
+		c="$CLAUDE"; [ -n "$model" ] && c="$c --model $model"
+		# `|| fresh`: a --continue that exits non-zero (a transcript Claude Code cannot resume) must not cost the session itself
+		mconv="$(sed -n 3p "$mk")"; case "$mconv" in *[!0-9a-f-]*) mconv="" ;; esac
+		oc="$(own_convo "$cwd" "$mconv")"; case "$oc" in continue|"") ;; *[!0-9a-f-]*) oc="" ;; esac
+		# its own interactive conversation by id (a key can be shared by two folders; a scheduled job's transcript is not a conversation to come back to);
+		# "continue" only where nothing contradicts it (see own_convo); otherwise a FRESH session
+		case "$oc" in "") ;; continue) c="$c --continue || $c" ;; *) c="$c --resume $oc || $c" ;; esac
+		case "$model" in open:*) c="$(open_cmd "$model" --continue)" || continue; c="$c || $(open_cmd "$model" '')" ;; esac
+		tmux -L claw ${CONF:+-f "$CONF"} new-session -d -s "$s" -c "$cwd" "$c" \
+			&& { echo "claw-attach: restored $s in $cwd"; [ -n "$oc" ] && printf "%s\n%s\n%s\n" "$cwd" "$model" "$oc" > "$mk"; } || echo "claw-attach: could not restore $s" >&2
+	done
+	exit 0
+fi
+
+# Stopped-from-the-journal marker: the checkpoint skill's Stop hook touches
+# ~/.cache/claw-stop/<session>.stopped right before it kills the session (the two
+# paths MUST match). Without this gate the create below would resurrect the
+# session within seconds of the 🛑. The marker is NOT consumed (a kill closes EVERY
+# attached pane, so N panes = N respawns; a one-shot marker let the second respawn
+# re-create the session): it is honored by AGE (10 min) and only an explicit ▶ start
+# (5th arg `start` - URL-sourced, so it only gates this rm, never interpolated)
+# removes it. While it is fresh and the session is really gone, say so and hold the
+# pane in a poll (not a plain sleep: attach the moment a ▶ start elsewhere recreates
+# the session); the dashboard tears the pane down once its poll sees the session gone.
+mkdir -p "$HOME/.cache/claw-stop"
+STOPPED="$HOME/.cache/claw-stop/$SESSION.stopped"
+# A start is honored ONCE: the pane URL keeps its 5th arg, and ttyd runs this script again with the same
+# args when the member presses Enter on "Press Enter to Reconnect" in a pane whose session was just stopped
+# (2026-12-14: that re-created the session 20 s after a checkpoint-and-stop, and the page waited forever for
+# it to be gone). So the dashboard sends `start-<id>`, a new id per press of start; the id is remembered and
+# a second run with the same id leaves the marker alone. A bare `start` (an older page) keeps the old rule.
+PENDSID=""
+NEWSTART=""   # this call is a NEW explicit start (the only thing that may make a missing folder or revive a closed session)
+SEENSTART=""  # the pane's start id was honored before: a pane left over from that start
+case "$INTENT" in
+	start) rm -f "$STOPPED"; NEWSTART=1 ;;
+	start-*)
+		sid="${INTENT#start-}"
+		case "$sid" in ''|*[!a-z0-9]*) ;; *)
+			if [ "$(cat "$HOME/.cache/claw-stop/$SESSION.start" 2>/dev/null)" != "$sid" ]; then
+				rm -f "$STOPPED"; NEWSTART=1; PENDSID="$sid"   # remembered as honored only once the session really exists (below): a reconnect while the create runs, or after a failed create, is still a new start
+			else
+				SEENSTART=1
+			fi ;;
+		esac ;;
+esac
+find "$STOPPED" -mmin +10 -delete 2>/dev/null || true
+if [ -f "$STOPPED" ] && ! tmux -L claw has-session -t "=$SESSION" 2>/dev/null; then
+	printf '%s\n' "Session $SESSION was stopped from the journal - not restarting it." \
+	               "This pane is out of date: reload the page, then press start for a new session."
+	while [ -f "$STOPPED" ] && [ -z "$(find "$STOPPED" -mmin +10 2>/dev/null)" ] \
+	      && ! tmux -L claw has-session -t "=$SESSION" 2>/dev/null; do sleep 3; done
+fi
+
+# A pane left over from an earlier start (same start id) whose session is gone, once the stopped marker has aged out: never create anything
+# again (the session may belong to a folder that was renamed or moved since): hold, the page replaces the pane.
+if [ -n "$SEENSTART" ] && ! tmux -L claw has-session -t "=$SESSION" 2>/dev/null; then
+	hold "Session $SESSION is not running and this pane is out of date." \
+	     "Reload the page, then press start for a new session."
+fi
+
+# Create the session running claude if absent, under a lock so two ttyd
+# connections can't race into two servers. Only CREATE when given a cwd: a stale
+# tab passing none must not spawn a wrong-dir session.
+#
+# Before a CREATE (and only a create), self-update claude so every freshly started
+# claw is born on the latest CLI. `claude update` is the native installer's own,
+# session-safe update (it swaps the versioned symlink; a running session keeps its
+# binary). CLAW_NO_UPDATE=1 skips it (image pinned, or offline). Best-effort: a
+# failed update still falls through to the launch. The create NARRATES into the
+# pane: a silent pane during a long download reads as a dead white box.
+# No apostrophes in the narration - it lives inside a single-quoted bash -c string.
+CREATE='tmux -L claw has-session -t "=$SESSION" 2>/dev/null || {
+	echo "No session yet - creating one.";
+	if [ -z "${CLAW_NO_UPDATE:-}" ]; then
+		echo "Updating Claude Code first (can take a minute - do not close this pane)...";
+		claude update 2>&1 || true;
+	fi;
+	echo "Launching...";
+	tmux -L claw ${CONF:+-f "$CONF"} new-session -d -s "$SESSION" -c "$CWD" "$CLAUDE" \
+		&& { printf "%s\n%s\n" "$CWD" "${MODEL:-}"; [ -z "${STARTIN:-}" ] || printf "%s\n" "$STARTIN"; } > "$LIVE/$SESSION";
+}'
+# A project dir under ~/projects is created on demand (a fresh ▶ on a project the
+# member has not cloned yet starts claude in an empty dir they then populate). Project
+# dirs are NESTED (<fullPath>, server/lib/sandbox.js; mkdir -p makes the parents). A pre-nested
+# FLAT clone ~/projects/<basename> of the SAME repo (origin url ends in <fullPath>[.git]) is moved
+# into place first, once, only when the nested dir is absent/empty (same rule as the bridge's clone_snippet).
+case "$CWD" in "$HOME"/projects/?*)
+	fp="${CWD#"$HOME"/projects/}"; ld="$HOME/projects/$(basename "$CWD")"
+	if [ "$fp" != "$(basename "$CWD")" ] && [ ! -d "$CWD/.git" ] && [ -d "$ld/.git" ]; then
+		u="$(git -C "$ld" config --get remote.origin.url 2>/dev/null || true)"
+		case "$u" in
+			*[/:]"$fp"|*[/:]"$fp.git") { [ ! -e "$CWD" ] || rmdir "$CWD" 2>/dev/null; } && mkdir -p "$(dirname "$CWD")" && mv "$ld" "$CWD" || true ;;
+		esac
+	fi
+	# the folder is made only by a new explicit start; a plain or stale attach to a folder that is gone (renamed, moved) holds instead
+	if [ -z "$NEWSTART" ] && [ ! -d "$CWD" ]; then
+		hold "The folder of this session is gone: it was renamed or moved." \
+		     "Reload the page, then press start for a new session."
+	fi
+	mkdir -p "$CWD" ;;
+esac
+if [ -n "$CWD" ]; then
+	# flock -o keeps the lock fd off the tmux server the create spawns (it would
+	# otherwise inherit and hold it forever). flock is optional (minimal images).
+	if command -v flock >/dev/null 2>&1; then
+		flock -o /tmp/claw-claw.lock bash -c "$CREATE" || true
+	else
+		bash -c "$CREATE" || true
+	fi
+fi
+
+# the start id counts as honored from here on, when the session exists (see the case above)
+if [ -n "$PENDSID" ] && tmux -L claw has-session -t "=$SESSION" 2>/dev/null; then printf '%s' "$PENDSID" > "$HOME/.cache/claw-stop/$SESSION.start"; fi
+tmux -L claw has-session -t "=$SESSION" 2>/dev/null \
+	|| hold "No session $SESSION in this sandbox and no project directory to create one in." \
+	        "This pane is out of date: reload the page, then press start to begin a session."
+exec tmux -L claw attach-session -t "=$SESSION"

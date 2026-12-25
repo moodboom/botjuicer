@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# sandbox-entry — PID 1 of a member sandbox: seed the member's home from the image's
+# skeleton, set the git identity the control plane passed, then serve ttyd.
+#
+# Env from the task definition (all optional):
+#   MAM_GIT_NAME / MAM_GIT_EMAIL   the member's git identity (every sandbox tool commits with it)
+#   TTYD_PORT                      default 7681
+#   MAM_CHATD_SECRET               bearer secret for mam-chatd (todo chat daemon); unset = chatd refuses everything
+#   MAM_CHATD_PORT                 default 7682
+#   MAM_TOOL_PACKS                 comma list of managed-tool packs to install into the home (docs/design/tooling.md T4; sandbox/tools/<pack>/install.sh)
+#   MAM_TTYD_CREDENTIAL            user:pass basic auth for ttyd (nginx injects it after the auth_request gate); unset = none
+#
+# Home is a persistent volume, so: product-owned context (the product's skills, CLAUDE.md, tmux conf)
+# is refreshed on EVERY start (an image rebuild reaches every member at their next
+# start); member-owned state (~/.claude/settings.json once it exists, ~/.claude/member.md - the member's own global
+# instructions, imported by the product CLAUDE.md - their own skills, credentials, sessions, repos, projects) is never touched.
+set -euo pipefail
+# This file is part of the product bundle (bin/sandbox-entry): /usr/local/bin/sandbox-entry is mam-shim, so a container start runs
+# the LIVE store's copy when one is published. B = the bundle this copy lives in.
+H="$HOME"; B="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+
+# A bind-mounted home (XFS quota mode) starts empty: give it the shell dotfiles a named volume copies from the image.
+for f in /etc/skel/.[!.]*; do [ -e "$H/${f##*/}" ] || cp "$f" "$H/"; done
+mkdir -p "$H/.claude" "$H/.config/claw" "$H/.local/bin" "$H/.cache/claw-stop" "$H/repos" "$H/projects"
+mam-refresh-home
+
+[ -n "${MAM_GIT_NAME:-}" ]  && git config --global user.name  "$MAM_GIT_NAME"
+[ -n "${MAM_GIT_EMAIL:-}" ] && git config --global user.email "$MAM_GIT_EMAIL"
+git config --global init.defaultBranch main
+
+# Tool packs (docs/design/tooling.md T4): each enabled pack's installer runs in the BACKGROUND (timeout 600s) when its VERSION stamp differs from
+# ~/.config/mam/tools/<pack>.ok, so an idempotent no-op restart costs nothing and the shell never waits. Output -> <pack>.log; a failure leaves
+# <pack>.warn (one line, read by `mam-tools`); the .run pid file lets `mam-tools` tell "installing" from a dead run. A revoked pack is left in
+# the home (members keep their files); it just stops being (re)installed.
+TD="$H/.config/mam/tools"; mkdir -p "$TD"; rm -f "$TD"/*.run   # pid files of a previous container are stale (pid reuse)
+IFS=, read -ra PACKS <<< "${MAM_TOOL_PACKS:-}"
+# Packs every member gets, grant or not (`# ALWAYS: 1` in the installer: the frontend pack), join the list.
+for f in "$B"/tools/*/install.sh; do
+	[ -f "$f" ] && grep -q '^# ALWAYS: 1' "$f" || continue
+	a="$(basename "$(dirname "$f")")"; case ",${MAM_TOOL_PACKS:-}," in *",$a,"*) ;; *) PACKS+=("$a") ;; esac
+done
+for p in "${PACKS[@]}"; do
+	[[ "$p" =~ ^[a-z][a-z0-9]*$ ]] && [ -f "$B/tools/$p/install.sh" ] || continue
+	want="$(sed -n 's/^# VERSION: //p' "$B/tools/$p/install.sh" | head -1)"
+	[ -f "$TD/$p.ok" ] && [ "$(cat "$TD/$p.ok")" = "$want" ] && continue
+	rm -f "$TD/$p.warn"
+	# `# BEFORE_SESSIONS: 1` (the frontend pack): run to the end HERE, before the sessions below are restored, at most 90 s. Claude Code
+	# shows a "plugin installed while this session was open: turn it on?" dialog in EVERY open session when a plugin arrives under it
+	# (seen 2026-12-10: 10 sessions blocked on it), and text typed into a session by a job or the checkpoint button is lost to that dialog.
+	if grep -q '^# BEFORE_SESSIONS: 1' "$B/tools/$p/install.sh"; then
+		if timeout 90s bash "$B/tools/$p/install.sh" > "$TD/$p.log" 2>&1; then echo "$want" > "$TD/$p.ok"
+		else echo "install failed (see $TD/$p.log)" > "$TD/$p.warn"; fi
+		continue
+	fi
+	( echo $BASHPID > "$TD/$p.run"
+	  if timeout 600s bash "$B/tools/$p/install.sh" > "$TD/$p.log" 2>&1; then echo "$want" > "$TD/$p.ok"
+	  else echo "install failed (see $TD/$p.log)" > "$TD/$p.warn"; fi
+	  rm -f "$TD/$p.run" ) &
+done
+
+# Bring back the claw sessions the last container stop took down (live markers in ~/.cache/claw-live, journal-claw skill
+# "Session restore"): detached tmux sessions on `claude --continue`, before ttyd serves so a first connection attaches to them
+# instead of racing a fresh create. Bounded and best-effort: a failed restore never keeps the sandbox from coming up.
+timeout 20s claw-attach --restore >> "$H/.cache/claw-restore.log" 2>&1 || true
+
+# mam-chatd (todo chat, member's own Claude login) in a respawn loop beside ttyd.
+# Both go through mam-shim, so each (re)start runs the CURRENT product version: mam-chatd exits by itself when the store publishes a
+# new one (idle only), and this loop then refreshes the home's product files and starts the new daemon - the hot-update path.
+first=1
+( while :; do [ -n "$first" ] || mam-refresh-home || true; first=; mam-chatd.mjs || true; sleep 1; done ) &
+
+# ttyd execs claw-attach per connection (journal-claw skill, "Serving chain"); -W makes
+# the terminal writable, --url-arg passes ?arg= query params as its argv, the dom
+# renderer avoids GPU-purgeable canvases. The reverse proxy in front of it is the
+# only thing that may reach this port (nginx auth_request), and it injects the member's credential (-c) so other sandboxes
+# on the network cannot drive this terminal.
+# -P 30: ttyd pings a websocket after N s without a valid pong and HANGS UP at N + 7 s (ttyd 1.7.7 src/server.c:
+# secs_since_valid_ping = N, secs_since_valid_hangup = N + 7). KEEP IT: this hangup is the only thing that reaps a connection
+# whose browser side is gone. The "Reconnecting..." drops start in the BROWSER (it reconnects with /token + /ws while the old
+# connection is still open here, several tabs within the same second), and the old one never gets a close through
+# Cloudflare / a TCP proxy / Caddy. 2026-11-19: with -P 43200 those leaked as extra tmux clients (3 per session in 5 minutes);
+# the drop rate is the same at -P 5, 30 and 43200, so the ping is not the cause. Lifetimes of 30k + 37 s in the
+# `__lws_lc_untag` lines are reaped orphans, not drops. The pings also keep Cloudflare's 100 s idle limit away.
+exec ttyd -p "${TTYD_PORT:-7681}" -P 30 -W --url-arg ${MAM_TTYD_CREDENTIAL:+-c "$MAM_TTYD_CREDENTIAL"} \
+	-t rendererType=dom -t disableLeaveAlert=true -t titleFixed=terminal \
+	claw-attach

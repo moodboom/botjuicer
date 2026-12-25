@@ -1,0 +1,5 @@
+#!/bin/sh
+# Managed Claude Code (node-app skill "Claude Code store"): the shared read-only store, flipped by the control plane, wins; the image copy is the fallback.
+s=/opt/mam/claude/current/bin/claude
+[ -x "$s" ] && exec "$s" "$@"
+exec /usr/bin/claude "$@"

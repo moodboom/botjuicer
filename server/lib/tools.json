@@ -1,0 +1,26 @@
+{
+  "browser": {
+    "kind": "image", "variant": "browser", "perm": "tool_browser", "tiers": ["med", "high", "unlimited"],
+    "desc": "web browsing for your sessions: open pages, read, click, fill forms, screenshot (headless Chromium in the sandbox, driven by the browser tools of Claude Code; mam-browser; image variant, ~400 MB + a 20 MB pack)",
+    "env": { "MAM_TOOL_BROWSER": "1", "MAM_TOOL_PACKS": "webmcp" }
+  },
+  "mail": {
+    "kind": "gateway", "perm": "tool_mail", "tiers": ["med", "high", "unlimited"],
+    "desc": "send email through the mail gateway (mam-mail; sender and caps are ours, per-member credential, audited)",
+    "env": { "MAM_MAIL_URL": "http://mailgw:7690" },
+    "limits": { "per_day": 50, "recipients": 5, "attach_mb": 10 }
+  },
+  "schedule": {
+    "kind": "app", "perm": "tool_schedule", "tiers": ["low", "med", "high", "unlimited"],
+    "desc": "scheduled jobs for your projects (mam-schedule; the app keeps the schedule, wakes your sandbox when a job is due and lets it sleep again; counts and run lengths by plan)"
+  },
+  "amazon": {
+    "kind": "app", "perm": "tool_amazon", "tiers": ["low", "med", "high", "unlimited"],
+    "desc": "turn a shopping list into one link that fills your Amazon cart (mam-amazon; you check out yourself, we never see your Amazon account)"
+  },
+  "devtools": {
+    "kind": "pack", "perm": "tool_devtools", "tiers": ["low", "med", "high", "unlimited"],
+    "desc": "home-level dev tools: gh, ripgrep, jq, a python venv (installed into your home on the next start, ~65 MB of your storage; mam-tools shows the state)",
+    "env": { "MAM_TOOL_PACKS": "devtools" }
+  }
+}

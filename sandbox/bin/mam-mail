@@ -1,0 +1,87 @@
+#!/usr/bin/env node
+// mam-mail - send email from the member's sandbox through the mail gateway (docs/design/tooling.md T3; registry tool `mail`, perm tool_mail).
+// Usage:
+//   mam-mail -s "subject" [-t a@x.com,b@y.com] [-a file]... [--md] [--dry-run] [body words... | body on stdin]
+//   echo '{"to":["a@x.com"],"subject":"s","text":"b","md":true}' | mam-mail --json     structured in, one JSON line out
+//   mam-mail --status                                                                   gateway health + whether the tool is on here
+// -t is required (a comma list or repeated). From is fixed by the gateway and Reply-To is your verified address. Caps (messages/day, recipients, attachment MB) are enforced by the gateway.
+// Exit codes: 0 sent / OK, 1 refused or failed (the reason is printed; a revoke after this sandbox started is a 403 refusal), 2 tool not enabled
+// in this sandbox (no env) or bad usage.
+// Talks to $MAM_MAIL_URL with the bearer $MAM_MAIL_CREDENTIAL for member $MAM_MAIL_UID (all three set only when the admin enabled the mail tool; a restart applies it).
+import { existsSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+
+const URL_ = (process.env.MAM_MAIL_URL || '').replace(/\/+$/, '');
+const CRED = process.env.MAM_MAIL_CREDENTIAL || '';
+const UID = Number(process.env.MAM_MAIL_UID) || 0; // the member's account id (the gateway recomputes the credential from it)
+const USAGE = 'usage: mam-mail -s subject [-t a@x.com,b@y.com] [-a file]... [--md] [--dry-run] [--json] [--status] [body words... | stdin]';
+let json = false;
+const out = (obj, text) => console.log(json ? JSON.stringify(obj) : text);
+const die = (code, msg, extra = {}) => { if (json) console.log(JSON.stringify({ ok: false, error: msg, ...extra })); console.error(`mam-mail: ${msg}`); process.exit(code); };
+const off = () => die(2, 'the mail tool is not enabled here (ask your admin for the tool_mail permission, then restart the sandbox)', { enabled: false });
+const stdin = async () => { const c = []; for await (const d of process.stdin) c.push(d); return Buffer.concat(c).toString('utf8'); };
+
+const a = process.argv.slice(2);
+const msg = { to: [], attachments: [] };
+let dry = false, status = false, md = false;
+const words = [];
+while (a.length) {
+  const x = a.shift();
+  if (x === '-t' || x === '--to') msg.to.push(...String(a.shift() ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+  else if (x === '-s' || x === '--subject') msg.subject = a.shift();
+  else if (x === '-a' || x === '--attach') {
+    const p = a.shift();
+    if (!p || !existsSync(p)) die(2, `attachment not found: ${p}`);
+    msg.attachments.push({ name: basename(p), content_b64: readFileSync(p).toString('base64') });
+  } else if (x === '--md') md = true;
+  else if (x === '--json') json = true;
+  else if (x === '--dry-run' || x === '-n') dry = true;
+  else if (x === '--status') status = true;
+  else if (x === '-h' || x === '--help') { console.log(USAGE); process.exit(0); }
+  else if (x === '--') words.push(...a.splice(0));
+  else if (x.startsWith('-') && x.length > 1) die(2, `unknown option ${x}\n${USAGE}`);
+  else words.push(x);
+}
+
+async function call(method, path, body) {
+  try {
+    const r = await fetch(URL_ + path, { method, headers: { authorization: `Bearer ${CRED}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(90000) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  } catch (e) { return { status: 0, body: { error: `cannot reach the mail gateway (${e.cause?.code || e.message})` } }; }
+}
+
+if (status) {
+  if (!URL_ || !CRED || !UID) { out({ ok: true, enabled: false }, 'mail: not enabled for this sandbox (no MAM_MAIL_URL / MAM_MAIL_CREDENTIAL / MAM_MAIL_UID)'); process.exit(2); }
+  const r = await call('GET', `/status/${UID}`);
+  if (r.status !== 200) die(1, r.body.error || `gateway answered ${r.status}`, { enabled: true });
+  const h = r.body;
+  if (h.tool === false) { out({ ok: true, enabled: false, gateway: h }, 'mail: DISABLED for you right now (switched off site-wide or not granted); ask your admin'); process.exit(1); }
+  const until = h.probationUntil ? new Date(h.probationUntil * 1000).toISOString().slice(0, 10) : '';
+  if (h.blocked) { out({ ok: true, enabled: false, blocked: h.blocked, gateway: h }, `mail: SUSPENDED after a ${h.blocked.feedback} (${new Date(h.blocked.at * 1000).toISOString().slice(0, 10)}); ask your admin to clear it`); process.exit(1); }
+  if (until) { out({ ok: true, enabled: true, probationUntil: h.probationUntil, gateway: h }, `mail: probation until ${until} (new accounts cannot send for the first days; an admin can lift it)`); process.exit(1); }
+  const L = h.limits; // the member's own caps (an older gateway sends none); 0 = no limit
+  const mine = L ? `; your plan: ${L.per_day ? `${L.per_day} per day` : 'no daily limit'} (${L.sent_today} sent today), up to ${L.recipients} recipients, ${L.attach_mb ? `attachments up to ${L.attach_mb} MB` : 'no attachment size limit'}` : '';
+  out({ ok: true, enabled: true, gateway: h }, `mail: enabled; gateway backend ${h.backend}${h.enabled ? '' : ' (DISABLED on this server)'}, ${h.reachable ? 'reachable' : 'NOT reachable'}${mine || `, ${h.sentToday} sent today (all members)`}${h.lastError ? `; last error: ${h.lastError}` : ''}`);
+  process.exit(h.enabled ? 0 : 1);
+}
+
+let req;
+if (json) { // also accepted in the JSON: attachments as filename/content(base64), to as one string; html is not
+  let m;
+  try { m = JSON.parse(await stdin()); } catch { die(2, 'stdin is not JSON'); }
+  req = { ...m, to: m.to ?? msg.to, subject: m.subject ?? msg.subject, attachments: [...(m.attachments ?? []).map((x) => ({ name: x.name ?? x.filename, content_b64: x.content_b64 ?? x.content })), ...msg.attachments] };
+  if (req.to.length === 0 || req.to === undefined) delete req.to;
+} else {
+  if (!msg.subject) die(2, USAGE);
+  const text = words.length ? words.join(' ') : process.stdin.isTTY ? '' : await stdin();
+  req = { to: msg.to, subject: msg.subject, text, attachments: msg.attachments, ...(md ? { md: true } : {}) };
+}
+if (dry) {
+  const shown = { ...req, attachments: (req.attachments ?? []).map((x) => ({ name: x.name, bytes: Math.floor(String(x.content_b64 ?? '').length * 3 / 4) })) };
+  out({ ok: true, dryRun: true, request: shown }, `would POST ${URL_ || '(no gateway configured)'}/send/${UID}\n${JSON.stringify(shown, null, 2)}`);
+  process.exit(0);
+}
+if (!URL_ || !CRED || !UID) off();
+const r = await call('POST', `/send/${UID}`, req);
+if (r.status === 200 && r.body.ok) { out(r.body, `sent to ${r.body.to.join(', ')} via ${r.body.via}`); process.exit(0); }
+die(1, r.body.error || `the gateway answered ${r.status}`, { status: r.status });

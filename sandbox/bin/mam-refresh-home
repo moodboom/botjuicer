@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# mam-refresh-home - copy the PRODUCT-owned files of the member's home from the bundle this script lives in (the live product store or
+# the image copy; mam-shim picks): the product's skills, ~/.claude/CLAUDE.md, the tmux conf. Run by sandbox-entry at every container
+# start and again before each mam-chatd (re)start, so a product update reaches a running sandbox's home too. Member-owned state
+# (~/.claude/settings.json once it exists, ~/.claude/member.md, their own skills, credentials, sessions, repos) is never touched.
+set -euo pipefail
+H="$HOME"; S="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)/skel"
+mkdir -p "$H/.claude/skills" "$H/.config/claw"
+for d in "$S/.claude/skills"/*/; do n="$(basename "$d")"; rm -rf "$H/.claude/skills/$n.new"; cp -r "$d" "$H/.claude/skills/$n.new"; rm -rf "$H/.claude/skills/$n"; mv "$H/.claude/skills/$n.new" "$H/.claude/skills/$n"; done
+cp "$S/.claude/CLAUDE.md" "$H/.claude/CLAUDE.md.new" && mv "$H/.claude/CLAUDE.md.new" "$H/.claude/CLAUDE.md"
+[ -f "$H/.claude/settings.json" ] || cp "$S/.claude/settings.json" "$H/.claude/settings.json"
+cp "$S/.config/claw/claw.tmux.conf" "$H/.config/claw/claw.tmux.conf"
+# A product command that is newer than this image has no link in /usr/local/bin. Give it one in ~/.local/bin (on PATH), through the
+# same shim, so a new command (mam-task, 2026-12-21) reaches a running sandbox with an app roll: no new image, no restart.
+B="$(dirname "$S")/bin"; mkdir -p "$H/.local/bin"
+for f in "$B"/mam-*; do
+	n="$(basename "$f")"
+	case "$n" in mam-ops|mam-shim|*.mjs) continue ;; esac
+	[ -x "$f" ] && [ ! -e "/usr/local/bin/$n" ] && [ ! -e "$H/.local/bin/$n" ] && [ -x /usr/local/bin/mam-shim ] && ln -s /usr/local/bin/mam-shim "$H/.local/bin/$n" || true
+done
+# Claude Code's first-run screens (text style / colours) are answered for the member (2026-12-07: straight to the prompt): mark its
+# onboarding as done in ~/.claude.json when the member's config does not say either way. Never changes a value that is already there.
+python3 - "$H/.claude.json" <<'PY' 2>/dev/null || true
+import json, os, sys
+p = sys.argv[1]
+try: d = json.load(open(p))
+except FileNotFoundError: d = {}
+if isinstance(d, dict) and 'hasCompletedOnboarding' not in d:
+    d['hasCompletedOnboarding'] = True
+    s = json.dumps(d, indent=2)
+    with open(p + '.mam-new', 'w') as f: f.write(s)
+    os.chmod(p + '.mam-new', 0o600); os.replace(p + '.mam-new', p)
+PY
+# Every session gets the web search server of a third party, Parallel (free, no key, no sign-in: web_search with excerpts, web_fetch a
+# page as text; the member's queries go to that company). Registered once in the member's Claude Code config; never re-added after
+# they remove it (the marker), never when they have one of that name. The operator's setting MAM_PARALLEL_URL (docs/self-host.md):
+# `off` = not added, a URL = another server. It is read from the environment, then from the product's settings.env (the app writes
+# its own setting there). `off` does not take the server away from a home that already has it: `claude mcp remove parallel` does.
+setting() { local v="${!1:-}"; [ -n "$v" ] || v="$(sed -n "s/^$1=//p" "$(dirname "$S")/settings.env" 2>/dev/null | head -1 || true)"; printf '%s' "$v"; }
+PU="$(setting MAM_PARALLEL_URL)"
+P="$H/.config/mam/parallel-added"
+if [ "$PU" != off ] && [ ! -e "$P" ] && command -v claude >/dev/null 2>&1; then
+  if python3 -c 'import json,sys; sys.exit(0 if "parallel" in (json.load(open(sys.argv[1])).get("mcpServers") or {}) else 1)' "$H/.claude.json" 2>/dev/null \
+     || timeout 20 claude mcp add --scope user --transport http parallel "${PU:-https://search.parallel.ai/mcp}" >/dev/null 2>&1; then
+    mkdir -p "$H/.config/mam" && : > "$P"
+  fi
+fi
+# Product tools newer than this sandbox's image have no /usr/local/bin shim (those symlinks are baked at image build). Link each such
+# tool into ~/.local/bin (first on PATH) as a mam-shim symlink, so a new helper reaches a running sandbox with an app roll alone and
+# still follows the store/disabled choice. Only our own links are ever replaced or pruned; a member's file of that name is kept.
+# mam-ops is internal (the app calls it by path), never linked.
+L="${MAM_SHIM_DIR:-/usr/local/bin}"; B="$(dirname "$S")/bin"; U="$H/.local/bin"
+if [ -x "$L/mam-shim" ]; then
+  mkdir -p "$U"
+  for l in "$U"/*; do [ -L "$l" ] && [ "$(readlink "$l")" = "$L/mam-shim" ] || continue
+    n="$(basename "$l")"; { [ -x "$B/$n" ] && [ ! -e "$L/$n" ]; } || rm -f "$l"; done
+  for f in "$B"/*; do n="$(basename "$f")"; [ -x "$f" ] && [ "$n" != mam-ops ] || continue
+    [ -e "$L/$n" ] || [ -e "$U/$n" ] || [ -L "$U/$n" ] || ln -s "$L/mam-shim" "$U/$n"; done
+fi

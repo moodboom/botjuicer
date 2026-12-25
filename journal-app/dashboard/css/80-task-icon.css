@@ -1,0 +1,16 @@
+/* ---- the task icon (provisional rule E; app.js taskIcon): one slot, one shape per state, the state as colour ---- */
+.bp-ti { position: relative; flex: 0 0 16px; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--ink-dim); line-height: 1; }
+.bp-ti svg { display: block; }
+.bp-ti[data-state="in_progress"] { color: var(--ok); }
+.bp-ti[data-state="planned"] { color: var(--accent); }
+.bp-ti[data-state="new"] { color: var(--warn); }
+.bp-ti[data-state="backlog"] { color: var(--ink-dim); }
+.bp-ti[data-state="done"] { color: var(--done); }
+.bp-ti[data-state="archived"] { color: var(--ink-dim); opacity: .65; }
+.bp-ti-files { position: absolute; right: -2px; bottom: -1px; width: 7px; height: 5px; border-radius: 1px; background: var(--ink-dim); box-shadow: 0 0 0 1.5px var(--panel); }
+.bp-ti[data-att]::after { content: ''; position: absolute; top: -2px; right: -3px; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--panel); }
+.bp-ti[data-att="asking"]::after { background: var(--warn); }
+.bp-ti[data-att="working"]::after { background: transparent; box-shadow: 0 0 0 1.5px var(--ok); animation: bp-ti-pulse 1.6s ease-in-out infinite; }
+@keyframes bp-ti-pulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+
+.bp-ti-top { color: var(--ink-dim); font-size: 13px; }

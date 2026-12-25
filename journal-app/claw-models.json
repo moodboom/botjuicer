@@ -1,0 +1,22 @@
+{
+  "_doc": "Claw model registry — the ONE map of which models the terminal can start on. 'claude' models run in every user sandbox under the user's OWN Claude login (bring-your-own Claude; we never pay for, resell or intermediate that usage). 'open' is the optional open-weights list (id/label/host/runtime/url/ctx/harness) — empty in the product; the UI builds every model dropdown from this file, PHP (bp_claw_models) feeds the boot payload.",
+  "claude": [
+    {
+      "id": "fable",
+      "label": "fable"
+    },
+    {
+      "id": "opus",
+      "label": "opus"
+    },
+    {
+      "id": "sonnet",
+      "label": "sonnet"
+    },
+    {
+      "id": "haiku",
+      "label": "haiku"
+    }
+  ],
+  "open": []
+}

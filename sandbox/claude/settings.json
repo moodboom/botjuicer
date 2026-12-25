@@ -1,0 +1,16 @@
+{
+  "skipDangerousModePermissionPrompt": true,
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/skills/checkpoint/claw-stop-after-turn.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

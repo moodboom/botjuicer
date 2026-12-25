@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// mam-schedule - the scheduled jobs of the member's projects (docs/design/schedule.md; registry tool `schedule`, skill `scheduled-jobs`).
+// The app keeps the schedule and wakes this sandbox when a job is due (a sandbox cron would not run while it sleeps); the command runs here.
+//   mam-schedule add <name> "<cron>" [--tz <zone>] [--timeout <min>] -- <command...>   (the project = the registered project of the cwd)
+//   mam-schedule add <name> "<cron>" [--tz <zone>] [--timeout <min>] --prompt "<text>" | --prompt-file <path>   (a Claude prompt: `claude -p` in the project)
+//   mam-schedule list [--all] [--json]          jobs of this project (--all: every project, and the task prompts, marked [task])
+//   mam-schedule show <name>                    one job, every field (the kind and the full prompt)
+//   mam-schedule rm <name>                      remove
+//   mam-schedule enable|disable <name>
+//   mam-schedule run <name>                     start it now, once (does not move the schedule)
+//   mam-schedule log <name> [-n N]              the last N lines (default 40) of the newest run's output (read from ~/.mam/jobs/<id>/)
+//   mam-schedule --status                       is it enabled, this plan's limits, how many jobs
+// cron = 5 fields `min hour day-of-month month day-of-week` (or @hourly @daily @weekly @monthly), in the member's time zone unless --tz.
+// Exit codes: 0 ok, 1 refused or failed (the reason is printed), 2 not available in this sandbox (no env / not enabled) or bad usage.
+// Talks to $MAM_SCHEDULE_URL with the bearer $MAM_SCHEDULE_CREDENTIAL for member $MAM_SCHEDULE_UID (set at sandbox start while the tool is enabled).
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+const URL_ = (process.env.MAM_SCHEDULE_URL || '').replace(/\/+$/, '');
+const CRED = process.env.MAM_SCHEDULE_CREDENTIAL || '';
+const UID = Number(process.env.MAM_SCHEDULE_UID) || 0;
+const HOME = process.env.HOME || '/home/mam';
+const USAGE = 'usage: mam-schedule add <name> "<cron>" [--tz zone] [--timeout min] (-- <command...> | --prompt "<text>" | --prompt-file <path>) | list [--all] [--json] | show <name> | rm <name> | enable <name> | disable <name> | run <name> | log <name> [-n N] | --status';
+let json = false;
+const die = (code, msg, extra = {}) => { if (json) console.log(JSON.stringify({ ok: false, error: msg, ...extra })); console.error(`mam-schedule: ${msg}`); process.exit(code); };
+const off = () => die(2, 'not available in this sandbox: the scheduled-jobs tool is not enabled for you (ask your admin), or this sandbox needs a restart to get it', { enabled: false });
+
+// POSIX single-quote one word; a word that IS a shell operator (`&&`, `|`, `>`, `2>&1` ...) stays bare, as `-- echo hi '&&' ls` always meant
+const shq = (w) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) || /^(&&|\|\||\||;|&|[0-9]?>>?|<|[0-9]?>&[0-9])$/.test(w) ? w : `'${String(w).replace(/'/g, `'\\''`)}'`);
+const a = process.argv.slice(2);
+const flags = { all: false, tz: '', timeout: '', n: 40, prompt: null, promptFile: '' };
+const pos = [];
+let status = false, command = null;
+while (a.length) {
+  const x = a.shift();
+  if (x === '--') { command = a.splice(0); break; }
+  else if (x === '--json') json = true;
+  else if (x === '--all') flags.all = true;
+  else if (x === '--status') status = true;
+  else if (x === '--prompt') flags.prompt = String(a.shift() ?? '');
+  else if (x === '--prompt-file') flags.promptFile = String(a.shift() ?? '');
+  else if (x === '--tz') flags.tz = String(a.shift() ?? '');
+  else if (x === '--timeout') flags.timeout = String(a.shift() ?? '');
+  else if (x === '-n') flags.n = Number(a.shift());
+  else if (x === '-h' || x === '--help') { console.log(USAGE); process.exit(0); }
+  else if (x.startsWith('-') && x.length > 1) die(2, `unknown option ${x}\n${USAGE}`);
+  else pos.push(x);
+}
+
+// the cwd as a path under ~/projects (the app resolves the registered project containing it); '' outside ~/projects
+const cwdRel = () => { const p = process.cwd(), root = join(HOME, 'projects') + '/'; return (p + '/').startsWith(root) ? p.slice(root.length).replace(/\/+$/, '') : ''; };
+
+async function call(method, path, body) {
+  try {
+    const r = await fetch(URL_ + `/${UID}${path}`, { method, headers: { authorization: `Bearer ${CRED}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(90000) });
+    const j = await r.json().catch(() => ({}));
+    return { status: r.status, body: j };
+  } catch (e) { return { status: 0, body: { message: `cannot reach the app (${e.cause?.code || e.message})` } }; }
+}
+const fail = (r) => die(r.body?.code === 'bp_schedule_off' ? 2 : 1, r.body?.message || r.body?.error || `the app answered ${r.status}`, { status: r.status, code: r.body?.code });
+const ok = (r) => r.status === 200 && r.body?.ok !== false;
+const when = (s) => (s ? new Date(s * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '-');
+const last = (j) => (j.running ? 'running' : j.last_status ? `${j.last_status}${j.last_exit !== null && j.last_status !== 'ok' && j.last_status !== 'error' ? ` (exit ${j.last_exit})` : ''} ${when(j.last_at)}` : 'never run');
+const oneLine = (t, n) => { const x = String(t).replace(/\s+/g, ' ').trim(); return x.length > n ? x.slice(0, n - 1) + '…' : x; };
+const row = (j) => `${j.enabled ? ' ' : 'x'} ${j.name.padEnd(20)} ${j.words.padEnd(26)} ${j.tz.padEnd(18)} next ${j.enabled ? when(j.next_at) : '-'}  last ${last(j)}${j.last_note ? `  [${j.last_note}]` : ''}${j.kind === 'prompt' ? `  prompt: ${oneLine(j.prompt, 50)}` : ''}`;
+
+if (!URL_ || !CRED || !UID) { if (status && json) console.log(JSON.stringify({ ok: true, enabled: false })); else if (status) console.log('schedule: not enabled for this sandbox (no MAM_SCHEDULE_URL / MAM_SCHEDULE_CREDENTIAL / MAM_SCHEDULE_UID)'); if (status) process.exit(2); off(); }
+
+if (status) {
+  const r = await call('GET', '/status');
+  if (r.status !== 200) fail(r);
+  const s = r.body, l = s.limits;
+  if (json) console.log(JSON.stringify(s));
+  else console.log(`schedule: ${s.enabled ? 'enabled' : 'DISABLED for you right now (not granted, or switched off site-wide)'}; ${s.count} job${s.count === 1 ? '' : 's'}${l.jobs ? ` of ${l.jobs}` : ''}; time zone ${s.tz}; at most every ${l.min_interval || 1} min, ${l.timeout ? `${l.timeout} min per run` : 'no run length limit'}`);
+  process.exit(s.enabled ? 0 : 2);
+}
+
+const cmd = pos.shift();
+const cwd = cwdRel();
+// the jobs of this project (or all), for name lookups
+async function jobs(all) {
+  const q = all || !cwd ? '?all=1' : `?cwd=${encodeURIComponent(cwd)}`;
+  const r = await call('GET', `/jobs${q}`);
+  if (!ok(r)) fail(r);
+  return r.body.jobs;
+}
+async function byName(name) {
+  if (!name) die(2, USAGE);
+  if (!cwd) die(2, 'run this from inside one of your projects (~/projects/...)');
+  const j = (await jobs(false)).find((x) => x.name === name);
+  if (!j) die(1, `no job named ${name} in this project (mam-schedule list)`);
+  return j;
+}
+
+if (cmd === 'add') {
+  const [name, cron, ...extra] = pos;
+  if (!name || !cron || extra.length) die(2, USAGE);
+  const hasCmd = !!(command && command.length), hasPrompt = flags.prompt !== null || !!flags.promptFile;
+  if (hasCmd === hasPrompt || (flags.prompt !== null && flags.promptFile)) die(2, 'give exactly one of: -- <command>, --prompt "<text>", --prompt-file <path>');
+  if (!cwd) die(2, 'run this from inside one of your projects (~/projects/...): a job belongs to a project');
+  const body = { cwd, name, cron };
+  // the job runs `bash -lc <command>`: ONE argument is that shell line as is (`-- "make && make test"`); several are an argv, each word
+  // quoted where it needs it (operators bare), so `-- sh -c 'echo $(pwd)'` or `-- mam-lookup news "two words"` keep their words (a plain join lost the quoting)
+  if (hasCmd) body.command = command.length === 1 ? command[0] : command.map(shq).join(' ');
+  else if (flags.promptFile) { try { body.prompt = readFileSync(flags.promptFile, 'utf8'); } catch (e) { die(2, `cannot read ${flags.promptFile}: ${e.code || e.message}`); } }
+  else body.prompt = flags.prompt;
+  if (flags.tz) body.tz = flags.tz;
+  if (flags.timeout) body.timeout_min = Number(flags.timeout);
+  const r = await call('POST', '/jobs', body);
+  if (!ok(r)) fail(r);
+  const j = r.body.job;
+  if (json) console.log(JSON.stringify(r.body)); else console.log(`added ${j.name} in ${j.project_title || j.project}${j.kind === 'prompt' ? ' (a Claude prompt)' : ''}: ${j.words} (${j.tz}), next run ${when(j.next_at)}, at most ${j.timeout_min} min per run`);
+} else if (cmd === 'list') {
+  const list = await jobs(flags.all);
+  if (json) console.log(JSON.stringify({ ok: true, jobs: list }));
+  else if (!list.length) console.log('no scheduled jobs' + (flags.all ? '' : ' in this project'));
+  else for (const j of list) console.log((flags.all ? (j.target === 'todo' ? `[task] ${j.title}  ` : `${j.project_title || j.project}  `) : '') + row(j));
+} else if (cmd === 'show') {
+  const j = await byName(pos[0]);
+  if (json) console.log(JSON.stringify({ ok: true, job: j }));
+  else for (const [k, v] of Object.entries({ ...j, next_at: when(j.next_at), last_at: when(j.last_at) })) console.log(`${k.padEnd(12)} ${v}`);
+} else if (cmd === 'rm' || cmd === 'enable' || cmd === 'disable') {
+  const j = await byName(pos[0]);
+  const r = cmd === 'rm' ? await call('DELETE', `/jobs/${j.id}`) : await call('PATCH', `/jobs/${j.id}`, { enabled: cmd === 'enable' });
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else console.log(cmd === 'rm' ? `removed ${j.name}` : `${j.name} ${cmd}d${cmd === 'enable' ? `, next run ${when(r.body.job.next_at)}` : ''}`);
+} else if (cmd === 'run') {
+  const j = await byName(pos[0]);
+  const r = await call('POST', `/jobs/${j.id}/run`);
+  if (!ok(r)) fail(r);
+  if (json) console.log(JSON.stringify(r.body)); else console.log(`started ${j.name}; follow it with: mam-schedule log ${j.name}`);
+} else if (cmd === 'log') {
+  const j = await byName(pos[0]);
+  const dir = join(HOME, '.mam', 'jobs', String(j.id));
+  const logs = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.log')).sort() : [];
+  if (!logs.length) die(1, `${j.name} has not produced a log yet`);
+  const n = Number.isInteger(flags.n) && flags.n > 0 ? flags.n : 40;
+  const lines = readFileSync(join(dir, logs.at(-1)), 'utf8').split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  console.error(`# ${logs.at(-1)}${j.running ? ' (still running)' : ''}`);
+  console.log(lines.slice(-n).join('\n'));
+} else die(2, cmd ? `unknown command ${cmd}\n${USAGE}` : USAGE);

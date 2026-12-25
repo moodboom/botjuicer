@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+// mam-connect - the sandbox end of "Connect a computer" (docs/design/connect-computer.md, piece 4): an ssh ProxyCommand that carries
+// stdin/stdout over one WebSocket to the app's relay (server/lib/relay.js), which pipes it to the agent on the member's own machine
+// and from there to that machine's sshd. ssh runs end to end through it; this helper and the relay only see ciphertext.
+//   mam-connect <machine>            use as:  ProxyCommand mam-connect <machine>
+//   mam-connect --status <machine>   is that machine connected right now? (exit 0 yes, 1 no)
+//   mam-connect which <machine>      which system of that computer is running now: prints windows | mac | linux [distribution] | off (exit 0 up, 1 off, 2 error)
+// Talks to $MAM_CONNECT_URL with the bearer $MAM_CONNECT_CREDENTIAL for member $MAM_CONNECT_UID (set at sandbox start when the deploy has the relay).
+// Exit codes: 0 the tunnel closed normally, 1 refused / not connected / dropped (reason on stderr, and FAST: ssh must not hang), 2 not available or bad usage.
+const URL_ = (process.env.MAM_CONNECT_URL || '').replace(/\/+$/, '');
+const CRED = process.env.MAM_CONNECT_CREDENTIAL || '';
+const UID = Number(process.env.MAM_CONNECT_UID) || 0;
+const HIGH = 1 << 20;
+const die = (code, msg) => { console.error(`mam-connect: ${msg}`); process.exit(code); };
+
+const args = process.argv.slice(2);
+if (args[0] === 'which') { // one computer can boot several systems under one name; only one is up at a time
+  const w = args[1] || '';
+  if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(w) || args.length !== 2) die(2, 'usage: mam-connect which <machine>');
+  if (!URL_ || !CRED || !UID) die(2, 'not available in this sandbox yet: it needs a sandbox restart, or this deploy has no computer connections');
+  let r; let j;
+  try {
+    r = await fetch(`${URL_}/which?uid=${UID}&name=${w}`, { headers: { Authorization: `Bearer ${CRED}` }, signal: AbortSignal.timeout(15000) });
+    j = await r.json();
+  } catch { die(2, 'no answer from the relay'); }
+  if (!r.ok) die(2, r.status === 404 ? `no computer named ${w}` : `the relay refused (${r.status})`);
+  if (!j.up) { console.log('off'); process.exit(1); }
+  console.log(j.os === 'linux' && j.flavor ? `linux ${j.flavor}` : j.os);
+  process.exit(0);
+}
+const status = args[0] === '--status';
+const name = args[status ? 1 : 0] || '';
+if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name) || args.length !== (status ? 2 : 1)) die(2, 'usage: mam-connect [--status] <machine>');
+if (!URL_ || !CRED || !UID) die(2, 'not available in this sandbox yet: it needs a sandbox restart, or this deploy has no computer connections');
+
+const ws = new WebSocket(`${URL_.replace(/^http/, 'ws')}/dial?uid=${UID}&name=${name}`, { headers: { Authorization: `Bearer ${CRED}` } });
+ws.binaryType = 'arraybuffer';
+let opened = false;
+const slow = setTimeout(() => die(1, 'no answer from the relay in 15 s'), 15000);
+
+ws.onopen = () => {
+  opened = true;
+  clearTimeout(slow);
+  if (status) { // an open dial that is not closed at once = the machine has an agent connected (4404 arrives right after the open otherwise)
+    setTimeout(() => { console.log(`${name}: connected`); process.exit(0); }, 1500);
+    return;
+  }
+  process.stdin.on('data', (d) => {
+    ws.send(d);
+    if (ws.bufferedAmount > HIGH) { // the relay is slower than ssh: stop reading until the queue drains
+      process.stdin.pause();
+      const t = setInterval(() => { if (ws.bufferedAmount < HIGH / 4) { clearInterval(t); process.stdin.resume(); } }, 10);
+    }
+  });
+  process.stdin.on('end', () => ws.close(1000));
+};
+ws.onmessage = (ev) => { if (!status) process.stdout.write(Buffer.from(ev.data)); };
+ws.onerror = () => { if (!opened) die(1, 'the relay refused the connection (credential, or computer connections are off)'); };
+ws.onclose = (ev) => {
+  clearTimeout(slow);
+  if (ev.code === 1000) process.exit(0);
+  if (ev.code === 4404) die(1, `${name} is not connected (its agent is not running or has no network)`);
+  if (ev.code === 4429) die(1, 'too many connections open to your computers at once (the limit is 8): close one and try again');
+  if (ev.code === 4408) die(1, `${name} did not answer`);
+  die(1, `the tunnel dropped (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`);
+};

@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+# mam-firecrawl - the member's OWN Firecrawl account (firecrawl.dev) for their Claude Code sessions: web search, page scraping, crawl, map,
+# extract through the Firecrawl MCP server (docs/design/tooling.md, "Firecrawl (member's own key)"). Python stdlib only. We never pay: the
+# key is theirs, it lives only in this workspace (~/.config/mam/firecrawl.json, mode 0600) and is never printed.
+#   mam-firecrawl status [--json]       connected or not, the masked key and the credits left (exit 3 = no key)
+#   mam-firecrawl setup --json-stdin    one JSON object {key} in, one JSON line out (the app's form); also: setup [--key-stdin]
+#   mam-firecrawl forget                remove the key, or sign out of the hosted server, and remove the MCP server registration
+#   mam-firecrawl login-start [--json]  the member path: register Firecrawl's HOSTED MCP server (sign-in, no key) and print {ok,url}: the page to sign in at
+#   mam-firecrawl login-finish --json-stdin   {redirect} in (the address the browser ended on, http://localhost:<port>/callback?code=...), one JSON line out
+#   mam-firecrawl login-cancel          end a sign-in in progress
+#   mam-firecrawl mcp                   run the MCP server (what `claude mcp add` registers; the key goes in the environment only)
+#   mam-firecrawl tools [basic|all]     which Firecrawl tools a session gets: search and scrape only (the default), or all of them
+# $MAM_FIRECRAWL_API = the API base (default https://api.firecrawl.dev; for tests), $MAM_FIRECRAWL_CONFIG = the key file,
+# $MAM_FIRECRAWL_PACK = the pack folder (default ~/.local/share/mam/firecrawl), $MAM_FIRECRAWL_MCP_URL = the hosted server (tests),
+# $MAM_FIRECRAWL_TMUX_SOCKET = a private tmux server name (tests), $MAM_FIRECRAWL_URL_WAIT / _FINISH_WAIT = poll seconds (tests).
+# The sign-in runs `claude mcp login firecrawl --no-browser` in a detached tmux session (it needs a terminal); the authorize URL and the
+# pasted redirect only pass through: never written to a file or a log.
+# Exit codes: 0 done, 1 failed (reason on stderr), 2 bad usage / pack not installed, 3 no key yet.
+import argparse
+import getpass
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.error
+import urllib.request
+
+NOKEY = 'no Firecrawl key yet: connect your account in the project settings (Web search) or run: mam-firecrawl setup'
+SECRETS = []
+HOSTED_URL = 'https://mcp.firecrawl.dev/v2/mcp-oauth'
+SESSION = 'mam-fc-login'
+_json_mode = False
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=1):
+        super().__init__(msg)
+        self.code = code
+
+
+def scrub(s):
+    s = str(s)
+    for sec in SECRETS:
+        if sec:
+            s = s.replace(sec, '***')
+    return s
+
+
+def die(code, msg):
+    sys.stderr.write('mam-firecrawl: %s\n' % scrub(msg))
+    sys.exit(code)
+
+
+def cfg_path():
+    return os.environ.get('MAM_FIRECRAWL_CONFIG') or os.path.expanduser('~/.config/mam/firecrawl.json')
+
+
+def pack_dir():
+    return os.environ.get('MAM_FIRECRAWL_PACK') or os.path.expanduser('~/.local/share/mam/firecrawl')
+
+
+def server_js():
+    return os.path.join(pack_dir(), 'node_modules', 'firecrawl-mcp', 'dist', 'index.js')
+
+
+def api_base():
+    return (os.environ.get('MAM_FIRECRAWL_API') or 'https://api.firecrawl.dev').rstrip('/')
+
+
+def load_key():
+    try:
+        with open(cfg_path(), encoding='utf-8') as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        raise Fail(NOKEY, 3)
+    k = c.get('key') if isinstance(c, dict) else None
+    if not isinstance(k, str) or not k:
+        raise Fail(NOKEY, 3)
+    SECRETS.append(k)
+    return k
+
+
+def save_key(key):
+    p = cfg_path()
+    d = os.path.dirname(os.path.abspath(p))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = '%s.tmp%d' % (p, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps({'key': key}) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def mask(key):
+    return 'fc-…' + key[-4:]
+
+
+def api_words(body, fallback):
+    try:
+        j = json.loads(body)
+        if isinstance(j, dict):
+            for k in ('error', 'message'):
+                if isinstance(j.get(k), str) and j[k].strip():
+                    return j[k].strip()[:300]
+    except ValueError:
+        pass
+    t = (body or '').strip()
+    return t[:300] if t and not t.lstrip().startswith('<') else fallback
+
+
+def credits(key):
+    """One free call: GET /v2/team/credit-usage -> remaining credits (int or None). Raises Fail with the API's words on 401/403."""
+    req = urllib.request.Request(api_base() + '/v2/team/credit-usage', headers={'Authorization': 'Bearer ' + key, 'Accept': 'application/json',
+                                                                              'User-Agent': 'mam-firecrawl'})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = r.read(200000).decode('utf-8', 'replace')
+    except urllib.error.HTTPError as e:
+        body = e.read(20000).decode('utf-8', 'replace')
+        if e.code in (401, 403):
+            raise Fail(api_words(body, 'Firecrawl refused that key (HTTP %d).' % e.code))
+        raise Fail('Firecrawl answered HTTP %d: %s' % (e.code, api_words(body, 'no details')))
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        raise Fail('could not reach Firecrawl: %s' % scrub(getattr(e, 'reason', e)))
+    try:
+        d = json.loads(body).get('data') or {}
+        n = d.get('remainingCredits')
+        return int(n) if isinstance(n, (int, float)) and not isinstance(n, bool) else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def ensure_pack():
+    """The MCP server's pack, installed on demand through mam-tools. -> '' when it is there, else a short problem."""
+    if os.path.isfile(server_js()):
+        return ''
+    try:
+        r = subprocess.run(['mam-tools', 'install', 'firecrawl'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=620)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'the search tools could not be installed yet (run: mam-tools install firecrawl)'
+    if r.returncode != 0 or not os.path.isfile(server_js()):
+        return 'the search tools could not be installed yet (run: mam-tools install firecrawl)'
+    return ''
+
+
+def claude(*args):
+    return subprocess.run(['claude', 'mcp'] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode
+
+
+def register():
+    """Register the MCP server for every session of this member (user scope), once. -> '' or a short problem."""
+    try:
+        if claude('get', 'firecrawl') == 0:
+            return ''
+        if claude('add', '--scope', 'user', 'firecrawl', '--', 'mam-firecrawl', 'mcp') != 0:
+            return 'the search tools are not registered with Claude Code yet (run: claude mcp add --scope user firecrawl -- mam-firecrawl mcp)'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'the search tools are not registered with Claude Code yet (run: claude mcp add --scope user firecrawl -- mam-firecrawl mcp)'
+    return ''
+
+
+def clean_key(v):
+    k = v.strip() if isinstance(v, str) else ''
+    if not k:
+        raise Fail('give the Firecrawl API key', 2)
+    if len(k) > 200 or any(c.isspace() for c in k) or not k.startswith('fc-'):
+        raise Fail('That does not look like a Firecrawl API key (it starts with fc-).')
+    return k
+
+
+# The hosted server lists about 40 tools (monitors, job and people search, agents ...). A session carries every one of them, so the
+# member gets search and scrape only unless they ask for all: deny rules in their Claude Code settings take a tool out of a session.
+# Wildcards by first letter, so a tool Firecrawl adds later is hidden too. Only our own rules are ever added or removed.
+def deny_rules():
+    out = ['mcp__firecrawl__firecrawl_%s*' % c for c in 'abcdefghijklmnopqrtuvwxyz']
+    return out + ['mcp__firecrawl__firecrawl_sa*', 'mcp__firecrawl__firecrawl_search_*', 'mcp__firecrawl__firecrawl_scrape_*',
+                  'mcp__firecrawl__alexandria_*', 'mcp__firecrawl__jobs_*', 'mcp__firecrawl__people_*']
+
+
+def settings_path():
+    return os.environ.get('MAM_FIRECRAWL_SETTINGS') or os.path.join(os.path.expanduser('~'), '.claude', 'settings.json')
+
+
+def tools_mode_path():
+    return os.path.join(os.path.dirname(cfg_path()), 'firecrawl-tools')
+
+
+def tools_mode():
+    try:
+        with open(tools_mode_path()) as f:
+            return 'all' if f.read().strip() == 'all' else 'basic'
+    except OSError:
+        return 'basic'
+
+
+def apply_tools(mode):
+    """Make the member's settings match the mode. Returns a warning string, or None. Never raises: the tools still work unlimited."""
+    path = settings_path()
+    try:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = {}
+        if not isinstance(d, dict):
+            raise ValueError
+        perms = d.get('permissions')
+        if perms is None:
+            perms = {}
+        deny = perms.get('deny') if isinstance(perms, dict) else None
+        if deny is None:
+            deny = []
+        if not isinstance(perms, dict) or not isinstance(deny, list):
+            raise ValueError
+        ours = deny_rules()
+        new = [r for r in deny if r not in ours] + (ours if mode == 'basic' else [])
+        if new == deny:
+            return None
+        if new:
+            perms['deny'] = new
+        else:
+            perms.pop('deny', None)
+        if perms:
+            d['permissions'] = perms
+        else:
+            d.pop('permissions', None)
+        text = json.dumps(d, indent=2) + '\n'
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.mam-fc.tmp'
+        with open(tmp, 'w') as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return None
+    except (OSError, ValueError):
+        return 'could not limit the Firecrawl tools to search and scrape (the Claude Code settings file could not be changed)'
+
+
+def cmd_tools(a):
+    if a.mode:
+        os.makedirs(os.path.dirname(tools_mode_path()), exist_ok=True)
+        if a.mode == 'all':
+            with open(tools_mode_path(), 'w') as f:
+                f.write('all\n')
+        else:
+            try:
+                os.unlink(tools_mode_path())
+            except FileNotFoundError:
+                pass
+        warn = apply_tools(a.mode)
+        if warn:
+            raise Fail(warn)
+    print('tools: %s' % ('all of them' if tools_mode() == 'all' else 'search and scrape only'))
+    if a.mode:
+        print('The change shows in a new session.')
+
+
+def cmd_status(a):
+    global _json_mode
+    _json_mode = a.json
+    try:
+        key = load_key()
+    except Fail:
+        reg = hosted_state()
+        if reg == 'connected':
+            apply_tools(tools_mode())
+            if a.json:
+                print(json.dumps({'ok': True, 'configured': True, 'mode': 'account', 'hint': '', 'credits': None}))
+            else:
+                print('connected: yes (Firecrawl account sign-in)')
+            return
+        if a.json:
+            print(json.dumps(dict({'ok': True, 'configured': False}, **({'pending': True} if reg == 'pending' else {}))))
+        raise
+    left = None
+    try:
+        left = credits(key)
+    except Fail:
+        pass
+    apply_tools(tools_mode())
+    if a.json:
+        print(json.dumps({'ok': True, 'configured': True, 'mode': 'key', 'hint': mask(key), 'credits': left}))
+    else:
+        print('connected: yes')
+        print('key:       %s' % mask(key))
+        print('credits:   %s' % ('%d left' % left if left is not None else 'unknown (the API did not answer)'))
+
+
+def cmd_setup(a):
+    global _json_mode
+    if a.json_stdin:
+        _json_mode = True
+        try:
+            d = json.loads(sys.stdin.read())
+            if not isinstance(d, dict):
+                raise ValueError
+        except ValueError:
+            raise Fail('bad JSON on stdin')
+        raw = d.get('key')
+    else:
+        raw = sys.stdin.readline() if (a.key_stdin or not sys.stdin.isatty()) else getpass.getpass('Firecrawl API key: ')
+    SECRETS.append(raw.strip() if isinstance(raw, str) else '')
+    key = clean_key(raw)
+    SECRETS.append(key)
+    left = credits(key)  # raises with the API's words on 401/403: nothing is saved then
+    save_key(key)
+    warn = ensure_pack() or register() or apply_tools(tools_mode())
+    out = {'ok': True, 'configured': True, 'mode': 'key', 'hint': mask(key), 'credits': left}
+    if warn:
+        out['warning'] = warn
+    if a.json_stdin:
+        print(json.dumps(out))
+    else:
+        print('Firecrawl connected: %s%s' % (mask(key), ', %d credits left' % left if left is not None else ''))
+        if warn:
+            sys.stderr.write('mam-firecrawl: %s\n' % warn)
+
+
+def cmd_forget(a):
+    kill_session()
+    apply_tools('all')   # takes our rules out again
+    try:
+        os.unlink(tools_mode_path())
+    except FileNotFoundError:
+        pass
+    if os.path.exists(cfg_path()):
+        try:
+            claude('remove', '--scope', 'user', 'firecrawl')
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            os.unlink(cfg_path())
+        except FileNotFoundError:
+            pass
+        print('Firecrawl key removed')
+        return
+    if registration()[0]:
+        for args in (('logout', 'firecrawl'), ('remove', '--scope', 'user', 'firecrawl')):
+            try:
+                claude(*args)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    print('Firecrawl disconnected')
+
+
+def claude_out(*args):
+    """-> (returncode, text) of `claude mcp ...` (stdout + stderr)."""
+    r = subprocess.run(['claude', 'mcp'] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
+    return r.returncode, r.stdout.decode('utf-8', 'replace')
+
+
+def registration():
+    """-> (registered, kind, connected, needs_auth) from `claude mcp get firecrawl`; kind is 'http', 'stdio' or ''."""
+    try:
+        rc, out = claude_out('get', 'firecrawl')
+    except (OSError, subprocess.TimeoutExpired):
+        return False, '', False, False
+    if rc != 0:
+        return False, '', False, False
+    low = out.lower()
+    kind = 'http' if re.search(r'type:\s*(http|sse)', low) or 'url:' in low else ('stdio' if 'stdio' in low or 'command:' in low else '')
+    needs = 'needs authentication' in low
+    return True, kind, (not needs) and re.search(r'\bConnected\b', out) is not None, needs
+
+
+def hosted_state():
+    """'connected' | 'pending' (registered, needs the sign-in) | '' (no hosted server)."""
+    reg, kind, conn, needs = registration()
+    if not reg or kind == 'stdio':
+        return ''
+    return 'connected' if conn else 'pending'
+
+
+def tmux(*args, input=None, timeout=10):
+    """The one place that runs tmux ($MAM_FIRECRAWL_TMUX_SOCKET = a private server for tests). -> CompletedProcess; raises Fail when tmux is missing."""
+    cmd = ['tmux']
+    cmd += ['-L', os.environ.get('MAM_FIRECRAWL_TMUX_SOCKET') or 'mam-fc']   # never the member's own tmux server: the terminals live there
+    try:
+        return subprocess.run(cmd + list(args), input=input, stdin=None if input is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Fail('the sign-in needs tmux, which is not available in this workspace')
+
+
+def session_alive():
+    try:
+        return tmux('has-session', '-t', '=' + SESSION).returncode == 0
+    except Fail:
+        return False
+
+
+def kill_session():
+    try:
+        tmux('kill-session', '-t', '=' + SESSION)
+    except Fail:
+        pass
+
+
+def pane_text():
+    try:
+        r = tmux('capture-pane', '-p', '-J', '-t', SESSION, '-S', '-200')
+    except Fail:
+        return ''
+    return r.stdout.decode('utf-8', 'replace') if r.returncode == 0 else ''
+
+
+def scrub_pane(text, n=5):
+    """The last few lines of the pane with every URL query, code= and state= taken out (the sign-in secrets)."""
+    text = re.sub(r'(https?://[^\s?]*)\?\S*', r'\1?…', text)
+    text = re.sub(r'\b(code|state)=\S+', r'\1=…', text)
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    return ' | '.join(lines[-n:])[:600]
+
+
+def extract_url(text):
+    i = text.find('Visit this URL')
+    if i < 0:
+        return ''
+    m = re.search(r'https?://[^\s]+', text[i:])
+    return m.group(0) if m else ''
+
+
+def wait_secs(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+def cmd_login_start(a):
+    global _json_mode
+    _json_mode = True
+    if os.path.exists(cfg_path()):
+        print(json.dumps({'ok': True, 'configured': True, 'mode': 'key'}))
+        return
+    reg, kind, conn, needs = registration()
+    if reg and kind == 'stdio':
+        print(json.dumps({'ok': True, 'configured': True, 'mode': 'key'}))
+        return
+    if reg and conn:
+        print(json.dumps({'ok': True, 'configured': True, 'mode': 'account'}))
+        return
+    if not reg:
+        try:
+            rc, _ = claude_out('add', '--scope', 'user', '--transport', 'http', 'firecrawl', os.environ.get('MAM_FIRECRAWL_MCP_URL') or HOSTED_URL)
+        except (OSError, subprocess.TimeoutExpired):
+            rc = 1
+        if rc != 0:
+            raise Fail('Claude Code could not add the Firecrawl connection in this workspace.')
+    kill_session()
+    inner = 'env PATH=%s HOME=%s timeout 900 claude mcp login firecrawl --no-browser' % (shlex.quote(os.environ.get('PATH', '')), shlex.quote(os.environ.get('HOME', '')))
+    r = tmux('new-session', '-d', '-s', SESSION, '-x', '400', '-y', '50', inner)
+    if r.returncode != 0:
+        raise Fail('the sign-in could not be started in this workspace')
+    deadline = time.time() + wait_secs('MAM_FIRECRAWL_URL_WAIT', 20)
+    pane = ''
+    while True:
+        pane = pane_text()
+        url = extract_url(pane)
+        if url:
+            SECRETS.append(url)
+            print(json.dumps({'ok': True, 'url': url}))
+            return
+        if time.time() >= deadline or not session_alive():
+            break
+        time.sleep(0.4)
+    last = scrub_pane(pane)
+    kill_session()
+    raise Fail('The sign-in page did not show up.' + (' Claude Code said: ' + last if last else ''))
+
+
+def check_redirect(v):
+    if not isinstance(v, str) or not v.strip():
+        raise Fail('Paste the address your browser ended on after you signed in.')
+    v = v.strip()
+    SECRETS.append(v)
+    if len(v) > 4000 or not re.fullmatch(r'[^\s\x00-\x1f\x7f]+', v):
+        raise Fail('That does not look like the address of the page that could not be opened.')
+    try:
+        u = urllib.parse.urlparse(v)
+        port = u.port
+    except ValueError:
+        raise Fail('That does not look like the address of the page that could not be opened.')
+    if u.scheme != 'http' or u.hostname not in ('localhost', '127.0.0.1') or port is None or u.path != '/callback' \
+            or 'code' not in urllib.parse.parse_qs(u.query):
+        raise Fail('That is not the right address. It starts with http://localhost and contains code=')
+    return v
+
+
+def cmd_login_finish(a):
+    global _json_mode
+    _json_mode = True
+    try:
+        d = json.loads(sys.stdin.read())
+        if not isinstance(d, dict):
+            raise ValueError
+    except ValueError:
+        raise Fail('bad JSON on stdin')
+    red = check_redirect(d.get('redirect'))
+    if not session_alive():
+        raise Fail('The sign-in window expired. Start again.')
+    r1 = tmux('load-buffer', '-b', 'mam-fc-redirect', '-', input=red.encode())
+    r2 = tmux('paste-buffer', '-d', '-b', 'mam-fc-redirect', '-t', SESSION) if r1.returncode == 0 else r1
+    if r2.returncode != 0:
+        raise Fail('The sign-in window expired. Start again.')
+    tmux('send-keys', '-t', SESSION, 'Enter')
+    deadline = time.time() + wait_secs('MAM_FIRECRAWL_FINISH_WAIT', 40)
+    while True:
+        time.sleep(1.5)
+        reg, kind, conn, needs = registration()
+        if reg and conn:
+            kill_session()
+            apply_tools(tools_mode())
+            print(json.dumps({'ok': True, 'configured': True, 'mode': 'account'}))
+            return
+        if time.time() >= deadline:
+            break
+    last = scrub_pane(pane_text())
+    kill_session()
+    raise Fail('Firecrawl did not accept that sign-in. Start again.' + (' Claude Code said: ' + last if last else ''))
+
+
+def cmd_login_cancel(a):
+    kill_session()
+    print(json.dumps({'ok': True}))
+
+
+def cmd_mcp(a):
+    key = load_key()
+    js = server_js()
+    if not os.path.isfile(js):
+        raise Fail('the Firecrawl pack is not installed yet (run: mam-tools install firecrawl)', 2)
+    env = dict(os.environ)
+    env['FIRECRAWL_API_KEY'] = key
+    sys.stdout.flush()
+    os.execvpe('node', ['node', js], env)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog='mam-firecrawl', description="the member's own Firecrawl account for their sessions")
+    sub = p.add_subparsers(dest='cmd', required=True)
+    s = sub.add_parser('status')
+    s.add_argument('--json', action='store_true')
+    s = sub.add_parser('setup')
+    s.add_argument('--json-stdin', action='store_true')
+    s.add_argument('--key-stdin', action='store_true')
+    sub.add_parser('forget')
+    s = sub.add_parser('login-start')
+    s.add_argument('--json', action='store_true')
+    s = sub.add_parser('login-finish')
+    s.add_argument('--json-stdin', action='store_true')
+    sub.add_parser('login-cancel')
+    sub.add_parser('mcp')
+    s = sub.add_parser('tools')
+    s.add_argument('mode', nargs='?', choices=['basic', 'all'])
+    return p
+
+
+def main():
+    a = parser().parse_args()
+    fn = globals()['cmd_' + a.cmd.replace('-', '_')]
+    try:
+        fn(a)
+    except Fail as e:
+        if _json_mode and a.cmd in ('setup', 'login-start', 'login-finish'):
+            print(json.dumps({'ok': False, 'error': scrub(e)}))
+        die(e.code, str(e))
+    except (OSError, EOFError) as e:
+        die(1, 'problem: %s' % scrub(e))
+    except BrokenPipeError:
+        sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

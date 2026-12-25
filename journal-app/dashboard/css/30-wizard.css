@@ -1,0 +1,119 @@
+/* ---- first-run wizard ---- */
+.bp-modal-ov.bp-over-wiz { z-index: 400; } /* a question asked from inside the wizard */
+.bp-wiz-ov { position: fixed; inset: 0; z-index: 300; background: var(--bg); color: var(--ink); overflow: hidden; }
+.bp-wiz { box-sizing: border-box; max-width: 720px; height: 100%; margin: 0 auto; padding: 24px 16px 12px; display: flex; flex-direction: column; }
+.bp-wiz-page { flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-right: 2px; } /* the page scrolls, the bar below stays put */
+.bp-wiz-page.bp-wiz-welcome { display: flex; }
+.bp-wiz-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+.bp-wiz-welcome { position: relative; }
+.bp-wiz-words { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 0; } /* the greetings sit behind the mascot and the name */
+.bp-wiz-word { position: absolute; white-space: nowrap; font-weight: 500; color: var(--ink-dim); opacity: 0; animation: bp-wiz-drift 3.5s ease-in-out both; }
+@keyframes bp-wiz-drift { 0% { opacity: 0; transform: translateY(0); } 25% { opacity: .55; } 75% { opacity: .55; } 100% { opacity: 0; transform: translateY(-44px); } }
+@keyframes bp-wiz-fade { 0%, 100% { opacity: 0; } 30%, 70% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { .bp-wiz-word { animation-name: bp-wiz-fade; } }
+.bp-wiz-mascot { position: relative; z-index: 1; height: 170px; display: flex; align-items: center; justify-content: center; }
+.bp-wiz-brand.bp-wiz-brand-mark { width: min(100%, 640px); color: var(--accent); line-height: 0; } /* the outlined wordmark (welcome.js bpWordmark): the svg takes the accent ink */
+.bp-wiz-brand-mark svg { display: block; width: 100%; height: auto; }
+.bp-wiz-brand { position: relative; z-index: 1; margin-top: 8px; font-size: clamp(40px, 11vw, 84px); font-weight: 700; line-height: 1.1; letter-spacing: -.01em; color: var(--ink); overflow-wrap: anywhere; }
+.bp-wiz-h { font-size: 24px; font-weight: 600; margin: 8px 0 16px; overflow-wrap: anywhere; }
+.bp-wiz-cards { display: grid; grid-template-columns: 1fr; gap: 12px; }
+@media (min-width: 640px) { .bp-wiz-cards { grid-template-columns: repeat(3, 1fr); } }
+.bp-wiz-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
+.bp-wiz-card-t { font-weight: 600; margin-bottom: 6px; }
+.bp-wiz-card-b { color: var(--ink-dim); font-size: 14px; line-height: 1.45; }
+.bp-wiz-note { color: var(--ink-dim); font-size: 14px; line-height: 1.5; margin: 4px 2px 8px; }
+.bp-wiz-bar { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.bp-wiz-dots { display: flex; gap: 8px; }
+.bp-wiz-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.bp-wiz-dot.on { background: var(--accent); }
+.bp-wiz-acts { display: flex; align-items: center; gap: 8px; }
+.bp-youre-set .bp-wiz-note { font-weight: 400; white-space: normal; line-height: 1.5; margin: 0 2px; } /* a wizard note inside a small modal (.bp-ask sets nowrap + bold) */
+
+/* Top-bar mascot slot (the rig itself styles .bpm, injected by mascot.js) + the ?mascot=lab test page */
+.bp-mlab { position: fixed; inset: 0; z-index: 200; background: rgba(0, 0, 0, .55); display: flex; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box; }
+.bp-mlab-card { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; width: 100%; max-width: 520px; box-sizing: border-box; }
+.bp-mlab-card h2 { margin: 0 0 8px; font-size: 16px; }
+.bp-mlab-x { position: absolute; top: 10px; right: 12px; background: transparent; border: 0; color: var(--ink-dim); font-size: 16px; cursor: pointer; }
+.bp-mlab-x:hover { color: var(--ink); }
+.bp-mlab-stage { display: flex; justify-content: center; padding: 28px 0 40px; }
+.bp-mlab-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.bp-mlab-lbl { width: 52px; color: var(--ink-dim); font-size: 12px; }
+.bp-mlab-btn { padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; cursor: pointer; }
+.bp-mlab-btn:hover { border-color: var(--accent); }
+.bp-mlab-log { margin-top: 12px; font: 12px ui-monospace, monospace; color: var(--ink-dim); }
+/* the shared "Create your account" page (welcome.js account(): public page and in-app first run draw the same one) */
+.bp-acct-part { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 0 0 12px; background: var(--panel); min-width: 0; }
+.bp-acct-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.bp-acct-mark { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--accent); color: var(--accent); display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600; }
+.bp-acct-title { font-weight: 600; flex: 0 0 auto; }
+.bp-acct-sum { color: var(--ink-dim); font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
+.bp-acct-body { margin-top: 8px; min-width: 0; }
+.bp-acct-sum:empty { display: none; }
+.bp-acct-part.is-done .bp-acct-mark { background: var(--ok); border-color: var(--ok); color: var(--bg); }
+.bp-acct-part.is-done .bp-acct-mark::after { content: ''; width: 5px; height: 10px; border: solid var(--bg); border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
+.bp-wiz-acts .bp-ask-btn:disabled { opacity: .45; cursor: default; }
+.bp-acct-part.is-done { padding-top: 9px; padding-bottom: 9px; }
+.bp-acct-part.is-done .bp-acct-body, .bp-acct-part.is-locked .bp-acct-body { display: none; }
+.bp-acct-part.is-locked { background: none; opacity: .55; }
+.bp-acct-part.is-locked .bp-acct-mark { border-color: var(--line); color: var(--ink-dim); }
+.bp-acct-part.is-active { border-color: var(--accent); }
+@media (max-width: 480px) { .bp-acct-head { flex-wrap: wrap; } .bp-acct-sum { flex: 1 1 100%; padding-left: 34px; margin-top: -4px; } }
+/* Connect Claude panel (the wizard's Claude step, member-login chat): instructions, actions, small embedded sign-in terminal */
+.bp-connect { display: flex; flex-direction: column; gap: 10px; }
+.bp-connect-main { font-size: 16px; padding: 10px 18px; text-decoration: none; display: inline-block; }
+.bp-connect .term-frame { height: 40vh; height: 40dvh; min-height: 240px; }
+.bp-connect-keys { display: flex; gap: 8px; margin: 8px 0 2px; flex-wrap: wrap; } /* arrows / enter / esc for Claude's menus (a phone has none) */
+.bp-connect-state { color: var(--ink-dim); font-size: 14px; }
+.bp-connect-state.ok { color: var(--ok); font-weight: 700; }
+.bp-connect-state.bad { color: var(--bad); }
+/* a connection being made (owner 2026-12-07: a serious "connecting" state): a ring that turns, the step in words, and a bar that runs under it */
+.bp-connect-state.busy { position: relative; display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 600; padding: 10px 0 14px; }
+.bp-connect-state.busy::before { content: ''; flex: none; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--ok); animation: bp-spin .8s linear infinite; }
+.bp-connect-state.busy::after { content: ''; position: absolute; left: 0; bottom: 4px; height: 2px; width: 30%; border-radius: 2px; background: var(--ok); animation: bp-connect-run 1.4s ease-in-out infinite; }
+.bp-pc-wait .bp-connect-state.busy { flex: 1; }
+@keyframes bp-connect-run { 0% { left: 0; width: 8%; } 50% { left: 35%; width: 40%; } 100% { left: 92%; width: 8%; } }
+@media (prefers-reduced-motion: reduce) { .bp-connect-state.busy::before, .bp-connect-state.busy::after { animation: none; } }
+.bp-connect-manual { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.bp-connect-manual .bp-ask-input { flex: 1 1 200px; width: auto; }
+.bp-connect-term { margin-bottom: 0; flex: 0 0 auto; }
+/* the sign-in terminal works off-screen (a real size, so xterm lays the link out on wide rows); shown only when the sign-in stalls */
+.bp-connect-off { position: fixed; left: -10000px; top: 0; width: 900px; height: 520px; }
+.bp-connect-term .term-frame { height: 260px; }
+
+/* site extensions (docs/design/site-ext.md): the top-bar slot and the left-column panels an operator's extension fills */
+.bp-ext-topbar { display: inline-flex; align-items: center; gap: 6px; }
+.bp-ext-topbar:empty { display: none; }
+.bp-ext-panel { padding: 2px 8px 8px; }
+
+/* the pill shown while the app is being replaced during a roll (app.js maintBanner) */
+.bp-maint { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 1000; display: flex; flex-direction: column; align-items: center; gap: 10px; box-sizing: border-box; width: max-content; max-width: calc(100vw - 32px); padding: 28px 40px 30px; border-radius: 18px; text-align: center; background: #1d2130; color: #e8ebf2; border: 1px solid rgba(255, 255, 255, .18); box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .35), 0 18px 60px rgba(0, 0, 0, .55); pointer-events: none; }
+.bp-maint-face { display: inline-flex; width: 88px; height: 88px; }
+.bp-maint-t { font-size: 26px; font-weight: 650; line-height: 1.2; }
+.bp-maint-s { font-size: 16px; opacity: .8; }
+@media (max-width: 520px) { .bp-maint { padding: 22px 22px 24px; } .bp-maint-t { font-size: 21px; } .bp-maint-s { font-size: 15px; } }
+.bp-pick-tree { flex: 1 1 auto; min-height: 120px; max-height: 45vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.bp-pick-row { display: block; width: 100%; text-align: left; padding: 8px 8px; background: none; border: 0; border-radius: 0; color: var(--ink); font-size: 14px; cursor: pointer; overflow-wrap: anywhere; }
+.bp-pick-row:hover { background: var(--panel-2); }
+.bp-pick-row.sel { background: var(--accent); color: #fff; }
+.bp-ask-input:disabled { opacity: .5; }
+
+.bp-ask-btn:disabled { opacity: .45; cursor: default; }
+.bp-link-badge { position: absolute; top: -5px; right: -5px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: var(--bg); font: 700 10px/16px system-ui, sans-serif; text-align: center; pointer-events: none; }
+.bp-link-badge[hidden] { display: none; }
+
+/* two-step sign-in set-up (BPWelcome.twoStep: the Settings modal and the first-run wizard's account page) */
+.bp-2fa{max-width:420px;white-space:normal;font-weight:400;line-height:1.45;font-size:14px} /* the Settings modal carries .bp-ask (a button class: nowrap, bold): reset it here */
+.bp-2fa-note{margin:0 0 10px;color:var(--ink-dim);font-size:14px;line-height:1.45}
+.bp-2fa-step{margin:0 0 10px;font-size:15px;line-height:1.45}
+.bp-2fa-cant{display:inline-block;margin:0 0 14px;font-size:13px;color:var(--ink-dim)}
+.bp-2fa-qr{width:200px;max-width:100%;margin:0 0 12px;border-radius:6px;overflow:hidden;background:#fff}
+.bp-2fa-qr svg{display:block;width:100%;height:auto}
+.bp-2fa-secret{font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.06em;margin:0 0 12px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel-2);overflow-wrap:anywhere;user-select:all}
+.bp-2fa-field{display:block;margin:0 0 6px}
+.bp-2fa-field span{display:block;font-size:13px;color:var(--ink-dim);margin:0 0 4px}
+.bp-2fa-code{width:100%;box-sizing:border-box;font-size:18px;letter-spacing:.15em;text-align:center}
+.bp-2fa-err{min-height:0;color:var(--bad);font-size:14px;margin:6px 0 0;overflow-wrap:anywhere}
+.bp-2fa-err:empty{display:none}
+.bp-2fa-codes{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;margin:0 0 12px;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--panel-2);font:15px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.04em}
+.bp-2fa-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;justify-content:flex-start}
+
